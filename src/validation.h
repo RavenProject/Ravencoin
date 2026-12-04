@@ -611,6 +611,16 @@ bool IsRip5Active();
 
 bool AreTransferScriptsSizeDeployed();
 
+//! Check if the pay-to-asset-hash (P2AH) deployment is active
+bool AreAssetAuthDeployed();
+/** F-01/F-02: block-contextual P2AH deployment state (parent of the block being validated) */
+bool AreAssetAuthDeployedAt(const CBlockIndex* pindexPrev);
+/** True when this coin was created while P2AH was not active, so its spend
+ *  rule stays the pre-activation hashlock. Unknown heights are not grandfathered. */
+bool AssetAuthCoinPredatesActivation(const Coin& coin);
+/** R-01/F-05: block-contextual assets deployment state (parent of the block being validated) */
+bool AreAssetsDeployedAt(const CBlockIndex* pindexPrev);
+
 bool IsDGWActive(unsigned int nBlockNumber);
 bool IsMessagingActive(unsigned int nBlockNumber);
 bool IsRestrictedActive(unsigned int nBlockNumber);

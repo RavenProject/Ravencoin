@@ -604,7 +604,7 @@ bool Consensus::CheckTxInputs(const CTransaction& tx, CValidationState& state, c
 }
 
 //! Check to make sure that the inputs and outputs CAmount match exactly.
-bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, CAssetsCache* assetCache, bool fCheckMempool, std::vector<std::pair<std::string, uint256> >& vPairReissueAssets, const bool fRunningUnitTests, std::set<CMessage>* setMessages, int64_t nBlocktime,   std::vector<std::pair<std::string, CNullAssetTxData>>* myNullAssetData)
+bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, const CCoinsViewCache& inputs, CAssetsCache* assetCache, bool fCheckMempool, std::vector<std::pair<std::string, uint256> >& vPairReissueAssets, const bool fRunningUnitTests, std::set<CMessage>* setMessages, int64_t nBlocktime,   std::vector<std::pair<std::string, CNullAssetTxData>>* myNullAssetData, bool fAssetAuthDeployed)
 {
     // are the actual inputs available?
     if (!inputs.HaveInputs(tx)) {
@@ -665,6 +665,30 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
         }
     }
 
+    /** RVN START - Pay-to-asset-hash (P2AH) input authorization */
+    {
+        bool fHasAssetAuthInput = false;
+        for (unsigned int i = 0; i < tx.vin.size(); ++i) {
+            const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
+            if (coin.out.scriptPubKey.IsAssetAuthScript()) {
+                fHasAssetAuthInput = true;
+                break;
+            }
+        }
+
+        // Before activation the script is an ordinary hashlock, so block
+        // acceptance stays the same for nodes that do not know this rule.
+        // Once the deployment is active, outputs created before activation
+        // keep that hashlock. Outputs created under the active rule need
+        // owner authorization. P2SH spends that reveal the same script do too.
+        if (fAssetAuthDeployed && (fHasAssetAuthInput || AssetAuthSpendNeedsOwnerRules(tx, inputs, fAssetAuthDeployed))) {
+            std::string strAssetAuthError;
+            if (!CheckTxAssetAuthInputs(tx, inputs, strAssetAuthError))
+                return state.DoS(100, false, REJECT_INVALID, strAssetAuthError, false, "", tx.GetHash());
+        }
+    }
+    /** RVN END */
+
     // Create map that stores the amount of an asset transaction output. Used to verify no assets are burned
     std::map<std::string, CAmount> totalOutputs;
     int index = 0;
@@ -683,13 +707,20 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (fIsAsset && !AreAssetsDeployed())
                 return state.DoS(100, false, REJECT_INVALID, "bad-txns-is-asset-and-asset-not-active");
 
+            // Mempool policy rejects creating a P2AH output before activation.
+            // Blocks still accept that output so nodes that have not upgraded
+            // stay on the same chain. The spend of such an output stays the
+            // pre-activation hashlock after the deployment locks in.
+            if (fCheckMempool && txout.scriptPubKey.IsAssetAuthScript() && !fAssetAuthDeployed)
+                return state.DoS(0, false, REJECT_NONSTANDARD, "bad-txns-assetauth-not-active", false, "", tx.GetHash());
+
             if (txout.scriptPubKey.IsNullAsset()) {
                 if (!AreRestrictedAssetsDeployed())
                     return state.DoS(100, false, REJECT_INVALID,
                                      "bad-tx-null-asset-data-before-restricted-assets-activated");
 
                 if (txout.scriptPubKey.IsNullAssetTxDataScript()) {
-                    if (!ContextualCheckNullAssetTxOut(txout, assetCache, strError, myNullAssetData))
+                    if (!ContextualCheckNullAssetTxOut(txout, assetCache, strError, myNullAssetData, fAssetAuthDeployed))
                         return state.DoS(100, false, REJECT_INVALID, strError, false, "", tx.GetHash());
                 } else if (txout.scriptPubKey.IsNullGlobalRestrictionAssetTxDataScript()) {
                     if (!ContextualCheckGlobalAssetTxOut(txout, assetCache, strError))

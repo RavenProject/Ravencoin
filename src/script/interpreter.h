@@ -110,6 +110,15 @@ enum
     // Public keys in segregated witness scripts must be compressed
     //
             SCRIPT_VERIFY_WITNESS_PUBKEYTYPE = (1U << 15),
+
+    // This signature must use exactly SIGHASH_ALL (no SIGHASH_NONE,
+    // SIGHASH_SINGLE, or SIGHASH_ANYONECANPAY).
+    //
+    // Applied only to the key-protected owner inputs that authorize a
+    // post-activation pay-to-asset-hash spend. Those signatures have to
+    // commit to every input and output. Other inputs in the same transaction
+    // keep their own sighash type.
+            SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL = (1U << 16),
 };
 
 bool CheckSignatureEncoding(const std::vector<unsigned char> &vchSig, unsigned int flags, ScriptError *serror);
