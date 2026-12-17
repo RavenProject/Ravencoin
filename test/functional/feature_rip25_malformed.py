@@ -13,11 +13,13 @@ Node 0 runs with -par=1 so submitblock names script errors. Node 1 keeps the
 check queue and must refuse the same blocks. It also applies standard policy.
 """
 
-from test_framework.messages import COIN, ser_string
+from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
+from test_framework.messages import COIN, CTxOut, ser_string
 from test_framework.rip25 import (
-    HOLD_KEY, HOLD_P2AH, HOLD_SCRIPT, Holder, OP_0, OP_1, OP_2, OP_2DROP, OP_5, OP_CHECKSIG, OP_ENDIF, OP_IF,
-    OP_NOP, OP_RETURN, RIP25TestBase, clone_tx, make_tx, native_spk, p2ah_holder_for, p2sh_spk, preimage_bytes,
-    protected_asset_spk, push, script_holder_for, set_witness, sha256, transfer_payload, tx_coin)
+    HOLD_KEY, HOLD_P2AH, HOLD_SCRIPT, Holder, OP_0, OP_1, OP_2, OP_2DROP, OP_3, OP_4, OP_5, OP_CHECKMULTISIG, OP_CHECKSIG,
+    OP_DROP, OP_ENDIF, OP_IF, OP_NOP, OP_RETURN, OP_RVN_ASSET, RIP25TestBase, clone_tx, get_witness,
+    make_tx as _make_tx, native_spk, p2ah_holder_for, p2sh_spk, preimage_bytes, protected_asset_spk, push,
+    script_holder_for, set_witness, sha256, transfer_payload, tx_coin)
 from test_framework.script import hash160
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -32,6 +34,16 @@ SIGHASH_MODES = ['NONE', 'SINGLE', 'NONE|ANYONECANPAY', 'SINGLE|ANYONECANPAY', '
 BAD_PREIMAGE = 'bad-txns-assetauth-bad-preimage'
 HASH_MISMATCH = 'bad-txns-assetauth-hash-mismatch'
 NO_OWNER = 'bad-txns-assetauth-insufficient-owner-movement'
+CHAIN = 'bad-txns-assetauth-chain'
+
+
+def carrier(*holders):
+    """An OP_RETURN revealing P2AH preimages, which the auth chain needs to trace an
+    owner token placed at a P2AH no input reveals."""
+    script = bytes([OP_RETURN])
+    for holder in holders:
+        script += bytes([OP_4]) + push(holder.preimage)
+    return (script, 0)
 BAD_OUTPUT = 'bad-pq-asset-output'
 NO_ANCHOR = 'bad-pq-asset-anchor'
 IO_MISMATCH = 'bad-tx-inputs-outputs-mismatch'
@@ -63,11 +75,81 @@ OUTPUT_REASONS = {
 }
 
 
+PIN = 1  # the wallet's default pin, exempt from the dust rule
+
+
+def pq_asset_program(script):
+    """(version, program) of an asset output held at a PQ key (v2) or script (v3), the
+    form consensus pins (GetPQAssetProgramVersion), else None."""
+    script = bytes(script)
+    if not (len(script) >= 26 + 1 + 4 + 32 and script[0] == OP_1 and script[1] in (OP_1, OP_3) and
+            script[2] == 20 and script[23] == OP_DROP and script[24] == OP_DROP and script[25] == OP_RVN_ASSET):
+        return None
+    start, size = 27, script[26]
+    if size == 0x4c:
+        start, size = 28, script[27]
+    if size < 4 or size > 0xff or start + size + 32 != len(script) or script[start:start + 3] != b'rvn':
+        return None
+    return (2 if script[1] == OP_1 else 3), script[-32:]
+
+
+def pq_pins(outputs):
+    """(script, amount) pins for the PQ programs (witness v2/v3, not P2AH) that these
+    outputs pay an asset to without paying them RVN (bad-pq-pin-missing otherwise)."""
+    scripts = {bytes(script) for script, _ in outputs}
+    pins = []
+    for script, _ in outputs:
+        held = pq_asset_program(script)
+        if held:
+            pin = native_spk(*held)
+            if pin not in scripts and pin not in pins:
+                pins.append(pin)
+    return [(pin, PIN) for pin in pins]
+
+
+def make_tx(inputs, outputs, locktime=0, pins=True):
+    """test_framework.rip25.make_tx, with the pin each PQ asset destination needs
+    appended after the given outputs (so their indexes stay), paid from the fee."""
+    outputs = list(outputs)
+    if pins:
+        outputs += pq_pins(outputs)
+    return _make_tx(inputs, outputs, locktime)
+
+
 class RIP25MalformedTest(RIP25TestBase):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 2
         self.extra_args = [ARGS + ['-par=1'], ARGS + ['-acceptnonstdtxn=0']]
+
+    def build_block(self, txs=(), coinbase_outputs=(), node=None, parent=None, time_offset=1, pins=True):
+        """RIP25TestBase.build_block, plus the pins coinbase asset outputs at a PQ address
+        need, paid from the subsidy."""
+        node = node or self.main_node
+        parent = parent or node.getbestblockhash()
+        header = node.getblockheader(parent)
+        self.block_counter += 1
+        coinbase = create_coinbase(header['height'] + 1)
+        coinbase.vin[0].scriptSig = bytes(coinbase.vin[0].scriptSig) + push(self.block_counter.to_bytes(4, 'little'))
+        outputs = list(coinbase_outputs)
+        if pins:
+            extra = pq_pins(outputs)
+            coinbase.vout[0].nValue -= sum(amount for _, amount in extra)
+            outputs += extra
+        for script, amount in outputs:
+            coinbase.vout.append(CTxOut(amount, script))
+        coinbase.rehash()
+        block = create_block(int(parent, 16), coinbase, header['time'] + time_offset)
+        block.nVersion = header['version']
+        for tx in txs:
+            tx.rehash()
+            block.vtx.append(tx)
+        if any(not tx.wit.is_null() for tx in block.vtx[1:]):
+            add_witness_commitment(block)
+        else:
+            block.hashMerkleRoot = block.calc_merkle_root()
+        block.solve()
+        return block
 
     def run_test(self):
         self.init_rip25()
@@ -138,7 +220,8 @@ class RIP25MalformedTest(RIP25TestBase):
         # miner put an owner token in protected form here, ahead of the rules.
         self.early_key = self.key_holder_before_activation()
         coin = self.legacy_owner['LEGACYB!']
-        tx = make_tx([coin], [(self.early_key.asset('LEGACYB!', COIN), 0)])
+        # Before activation: no pin rule yet, and no RVN in to pay one
+        tx = make_tx([coin], [(self.early_key.asset('LEGACYB!', COIN), 0)], pins=False)
         self.sign(tx, [0])
         self.accept_block([tx])
         self.early_owner = tx_coin(tx, 0)
@@ -318,7 +401,9 @@ class RIP25MalformedTest(RIP25TestBase):
         self.reject_everywhere(tx, NO_ANCHOR, description='P2SH-wrapped anchor')
 
         self.log.info('No anchor at all')
-        self.reject_everywhere(make_tx([held], [sink]), NO_ANCHOR, description='no anchor')
+        # The outsider's pin is 0 RVN: nothing pays for more
+        pin = (self.outsider.native, 0)
+        self.reject_everywhere(make_tx([held], [sink, pin]), NO_ANCHOR, description='no anchor')
 
         self.log.info('An anchor for a different script')
         other = script_holder_for(bytes([OP_1, OP_NOP]))
@@ -457,8 +542,11 @@ class RIP25MalformedTest(RIP25TestBase):
         self.reject_everywhere(tx, NO_OWNER, description='native: owner token only in an output')
 
         self.log.info('The right preimage and the anchor, with the owner token left behind')
-        tx = make_tx([coin, root['anchor']], payout + [(root['holder'].native, ANCHOR_VALUE - FEE)])
-        self.sign(tx, [1])
+        # The holder's anchor is bound to its assets, so the plain asset moves with it
+        # (else bad-pq-anchor-bind-spend comes first). Only the owner token stays put.
+        tx = make_tx([coin, root['asset'], root['anchor']],
+                     payout + [(root['holder'].asset('MFNAT'), 0), (root['holder'].native, ANCHOR_VALUE - FEE)])
+        self.sign(tx, [2])
         set_witness(tx, 0, [vault.preimage])
         self.reject_everywhere(tx, NO_OWNER, description='native: anchor without its owner token')
 
@@ -530,7 +618,8 @@ class RIP25MalformedTest(RIP25TestBase):
         # consumes it, and the design says each input needs nRequired of its named
         # tokens among the authorizers. So this is intended, not double counting.
         root = self.new_asset('MFSHARE')
-        self.new_asset('MFSHAREB', anchor=False)
+        # Every name in a P2AH must trace back to an anchored PQ owner, so B is anchored too
+        self.new_asset('MFSHAREB')
         first = self.p2ah_holder(1, ['MFSHARE!'])
         second = self.p2ah_holder(1, ['MFSHARE!', 'MFSHAREB!'])
         coin_a, coin_b, coin_c = self.fund([(first.native, ANCHOR_VALUE), (first.native, ANCHOR_VALUE),
@@ -547,7 +636,7 @@ class RIP25MalformedTest(RIP25TestBase):
 
         self.log.info('The threshold still counts distinct names: 2-of-2 needs both tokens')
         root2 = self.new_asset('MFSHAREC')
-        self.new_asset('MFSHARED', anchor=False)
+        self.new_asset('MFSHARED')
         both = self.p2ah_holder(2, ['MFSHAREC!', 'MFSHARED!'])
         coin = self.fund([(both.native, ANCHOR_VALUE)])[0]
         tx = make_tx([coin, root2['owner'], root2['anchor']],
@@ -562,16 +651,18 @@ class RIP25MalformedTest(RIP25TestBase):
         root_a = self.new_asset('MFCYA')
         root_b = self.new_asset('MFCYB', anchor=False)
         p2ah_a = self.p2ah_holder(1, ['MFCYA!'])
-        p2ah_b = self.p2ah_holder(1, ['MFCYB!'])
 
-        self.log.info('Hold B! at P2AH(A!). A! is still at its key, so the chain has a root')
+        self.log.info('Hold B! at P2AH(A!). A! is still at its anchored key, so the chain has a root')
         # B! sits at another key, whose anchor is needed
         anchor_b = self.fund([(root_b['holder'].native, ANCHOR_VALUE)])[0]
         move = make_tx([root_b['owner'], anchor_b],
-                       [(p2ah_a.asset('MFCYB!', COIN), 0), (root_b['holder'].native, ANCHOR_VALUE - FEE)])
+                       [(p2ah_a.asset('MFCYB!', COIN), 0), (root_b['holder'].native, ANCHOR_VALUE - FEE),
+                        carrier(p2ah_a)])
         self.sign(move, [1])
         self.accept_block([move])
         b_at_a = tx_coin(move, 0)
+        # B! now traces back through P2AH(A!), so the wallet builds P2AH(B!)
+        p2ah_b = self.p2ah_holder(1, ['MFCYB!'])
         target = self.fund([(p2ah_b.native, ANCHOR_VALUE)])[0]
 
         self.log.info('Positive control: the chain key -> P2AH(A!) -> B! -> P2AH(B!) is valid')
@@ -585,28 +676,33 @@ class RIP25MalformedTest(RIP25TestBase):
         control.vin[1].scriptSig = push(p2ah_a.preimage)
         self.accept_mempool(control)
 
-        self.log.info('Now close the cycle: A! moves to P2AH(B!)')
+        # Closing the cycle would leave both tokens with no root, so the auth
+        # chain rule refuses the move that closes it, and a cycle never forms.
+        self.log.info('Closing the cycle is refused: A! cannot move to P2AH(B!)')
         close = make_tx([root_a['owner'], root_a['anchor']],
-                        [(p2ah_b.asset('MFCYA!', COIN), 0), (root_a['holder'].native, ANCHOR_VALUE - FEE)])
+                        [(p2ah_b.asset('MFCYA!', COIN), 0), (root_a['holder'].native, ANCHOR_VALUE - FEE),
+                         carrier(p2ah_b)])
         self.sign(close, [1])
-        self.accept_block([close])
-        a_at_b = tx_coin(close, 0)
+        self.reject_everywhere(close, CHAIN, description='cycle closed')
 
-        self.log.info('Both held tokens spent together have no root')
-        tx = make_tx([b_at_a, a_at_b],
-                     [(p2ah_a.asset('MFCYB!', COIN), 0), (p2ah_b.asset('MFCYA!', COIN), 0)])
-        tx.vin[0].scriptSig = push(p2ah_a.preimage)
-        tx.vin[1].scriptSig = push(p2ah_b.preimage)
-        self.reject_everywhere(tx, NO_OWNER, description='cycle')
+        self.log.info('Nor in the same transaction that spends B! out of P2AH(A!)')
+        both = make_tx([b_at_a, root_a['owner'], root_a['anchor']],
+                       [(p2ah_a.asset('MFCYB!', COIN), 0), (p2ah_b.asset('MFCYA!', COIN), 0),
+                        (root_a['holder'].native, ANCHOR_VALUE - FEE), carrier(p2ah_b)])
+        self.sign(both, [2])
+        both.vin[0].scriptSig = push(p2ah_a.preimage)
+        self.reject_everywhere(both, CHAIN, description='cycle closed while B! moves')
 
-        self.log.info('The cycle does not authorize a third coin either')
-        tx = make_tx([target, b_at_a, a_at_b],
-                     [(p2ah_a.asset('MFCYB!', COIN), 0), (p2ah_b.asset('MFCYA!', COIN), 0),
-                      (self.outsider.native, ANCHOR_VALUE - FEE)])
-        set_witness(tx, 0, [p2ah_b.preimage])
-        tx.vin[1].scriptSig = push(p2ah_a.preimage)
-        tx.vin[2].scriptSig = push(p2ah_b.preimage)
-        self.reject_everywhere(tx, NO_OWNER, description='cycle with a third coin')
+        self.log.info('A vault naming the token it holds is a loop too: B! into P2AH(B!)')
+        loop = make_tx([b_at_a, root_a['owner'], root_a['anchor']],
+                       [(p2ah_b.asset('MFCYB!', COIN), 0), (root_a['holder'].asset('MFCYA!', COIN), 0),
+                        (root_a['holder'].native, ANCHOR_VALUE - FEE), carrier(p2ah_b)])
+        self.sign(loop, [2])
+        loop.vin[0].scriptSig = push(p2ah_a.preimage)
+        self.reject_everywhere(loop, CHAIN, description='vault holds its own signatory')
+
+        self.log.info('The chain is intact: the control still confirms')
+        self.accept_block([control])
 
     def test_owner_token_redirect(self):
         root = self.new_asset('MFREDIR')
@@ -639,8 +735,11 @@ class RIP25MalformedTest(RIP25TestBase):
 
         self.log.info('The old holder no longer controls the P2AH')
         old_anchor = self.fund([(root['holder'].native, ANCHOR_VALUE)])[0]
-        tx = make_tx([coin_b, old_anchor], [(root['holder'].native, 2 * ANCHOR_VALUE - FEE)])
-        self.sign(tx, [1])
+        # The old holder's new anchor binds to the asset it still holds, so that asset
+        # moves too (else bad-pq-anchor-bind-spend comes first)
+        tx = make_tx([coin_b, root['asset'], old_anchor],
+                     [(root['holder'].asset('MFREDIR'), 0), (root['holder'].native, 2 * ANCHOR_VALUE - FEE)])
+        self.sign(tx, [2])
         set_witness(tx, 0, [vault.preimage])
         self.reject_everywhere(tx, NO_OWNER, description='old holder spends after losing the token')
 
@@ -655,11 +754,18 @@ class RIP25MalformedTest(RIP25TestBase):
     def test_pre_activation_root(self):
         key = self.key_holder()
         anchor = self.fund([(key.native, ANCHOR_VALUE)])[0]
-        fee_holder = script_holder_for(ANYONE)
+        # Its own anyone-can-spend script: the shared ANYONE program holds assets from
+        # other cases, and spending from it would bind its anchors to them
+        fee_script = push(b'MFPREFEE') + bytes([0x75]) + ANYONE  # <data> OP_DROP OP_1
+        fee_holder = script_holder_for(fee_script)
         fee_a, fee_b = self.fund([(fee_holder.native, COIN), (fee_holder.native, COIN)])
 
         self.log.info('A classical owner token issued before activation is not a root')
-        vault = self.p2ah_holder(1, ['LEGACYA!'])
+        # The wallet refuses to build a P2AH from an untraceable signatory, but anyone
+        # can pay RVN to its program, so build it by hand
+        vault = p2ah_holder_for(preimage_bytes(1, ['LEGACYA!']))
+        assert_raises_rpc_error(-8, 'does not trace back to a PQ-anchored owner',
+                                self.main_node.createassetauthaddress, 1, ['LEGACYA!'])
         coin_a, coin_b = self.fund([(vault.native, ANCHOR_VALUE), (vault.native, ANCHOR_VALUE)])
         legacy = self.legacy_owner['LEGACYA!']
         tx = make_tx([coin_a, legacy], [(key.asset('LEGACYA!', COIN), 0), (key.native, ANCHOR_VALUE - FEE)])
@@ -670,18 +776,20 @@ class RIP25MalformedTest(RIP25TestBase):
         self.log.info('Moved to protected form it becomes a root: the documented limitation')
         migrate = make_tx([legacy, fee_a], [(key.asset('LEGACYA!', COIN), 0)])
         self.sign(migrate, [0])
-        set_witness(migrate, 1, [ANYONE])
+        set_witness(migrate, 1, [fee_script])
         self.accept_everywhere(migrate)
         tx = make_tx([coin_b, tx_coin(migrate, 0), anchor],
                      [(key.asset('LEGACYA!', COIN), 0), (key.native, 2 * ANCHOR_VALUE - FEE)])
         self.sign(tx, [2])
         set_witness(tx, 0, [vault.preimage])
         self.accept_everywhere(tx)
+        # Now at an anchored PQ key, it traces back, so the wallet builds a P2AH from it
+        self.main_node.createassetauthaddress(1, ['LEGACYA!'])
 
         self.log.info('An owner token already in protected form before activation is not a root')
         assert self.early_owner_height() < ACTIVATION_HEIGHT
         early = self.early_key
-        vault = self.p2ah_holder(1, ['LEGACYB!'])
+        vault = p2ah_holder_for(preimage_bytes(1, ['LEGACYB!']))
         coin_a, coin_b, early_anchor = self.fund([
             (vault.native, ANCHOR_VALUE), (vault.native, ANCHOR_VALUE), (early.native, ANCHOR_VALUE)])
         tx = make_tx([coin_a, self.early_owner, early_anchor],
@@ -692,7 +800,7 @@ class RIP25MalformedTest(RIP25TestBase):
 
         self.log.info('Positive control: the same token, moved once after activation, is a root')
         migrate = make_tx([self.early_owner, fee_b], [(early.asset('LEGACYB!', COIN), 0)])
-        set_witness(migrate, 1, [ANYONE])
+        set_witness(migrate, 1, [fee_script])
         self.accept_everywhere(migrate)
         tx = make_tx([coin_b, tx_coin(migrate, 0), early_anchor],
                      [(early.asset('LEGACYB!', COIN), 0), (early.native, 2 * ANCHOR_VALUE - FEE)])
@@ -996,67 +1104,119 @@ class RIP25MalformedTest(RIP25TestBase):
 
     # Weight -----------------------------------------------------------------
 
-    def discount_stack(self, script):
-        """200 items of 2421 bytes and a script that drops them. Not signatures."""
-        return [bytes([0x5a]) * 2421] * 200 + [script]
+    @staticmethod
+    def multisig_template(required, keys):
+        """OP_m <1312-byte key>... OP_n OP_CHECKMULTISIG: a known discount template (B16).
+        The keys are filler: the blocks using it are refused before scripts run."""
+        return (bytes([OP_1 + required - 1]) + push(bytes([0x5b]) * 1312) * keys +
+                bytes([OP_1 + keys - 1, OP_CHECKMULTISIG]))
+
+    @staticmethod
+    def signature_stack(script, count=16):
+        """A CHECKMULTISIG dummy, count 2421-byte signature-sized items and the script."""
+        return [b''] + [bytes([0x5a]) * 2421] * count + [script]
+
+    @staticmethod
+    def block_weights(block, discount):
+        """Raw weight, weight after the given discount, and serialized size of a block."""
+        base = len(block.serialize(False))
+        total = len(block.serialize(True))
+        return 3 * base + total, 3 * base + total - discount, total
 
     def test_weight(self):
         node = self.nodes[0]
-        drop_all = bytes([OP_2DROP] * 100 + [OP_1])
-        v3 = script_holder_for(drop_all)
-        v5_script = native_spk(5, sha256(b'future'))
-        pad = bytes([OP_RETURN]) + bytes(9999)
-        count = 17
         limit = 12000000
-        coins_v3 = self.fund([(v3.native, COIN // 10)] * (2 * count + 26))
-        coins_v5 = self.fund([(v5_script, COIN // 10)] * count)
+        drop_all = bytes([OP_2DROP] * 100 + [OP_1])
+        template = self.multisig_template(16, 16)
+        one_of_16 = self.multisig_template(1, 16)
+        pad = bytes([OP_RETURN]) + bytes(9999)
+        # Discount per input: half the PQ bytes (8x instead of 4x) of the template
+        full = (16 * 2421 + 16 * 1312) // 2
+        capped = (1 * 2421 + 16 * 1312) // 2
+        wide_count = 202
+        coins_drop = self.fund([(script_holder_for(drop_all).native, COIN // 10)] * 17)
+        coins_v3 = self.fund([(script_holder_for(template).native, COIN // 10)] * (wide_count + 34))
+        coins_one = self.fund([(script_holder_for(one_of_16).native, COIN // 10)])
+        coins_v5 = self.fund([(native_spk(5, sha256(b'future')), COIN // 10)] * 17)
 
-        def spend(coins, pad_count, script=drop_all):
-            tx = make_tx(coins, [(self.outsider.native, COIN // 20)] + [(pad, 0)] * pad_count)
+        def spend(coins, stack, pads, last_pad=pad):
+            outputs = [(self.outsider.native, COIN // 20)] + [(pad, 0)] * pads
+            if last_pad is not None and pads:
+                outputs[-1] = (last_pad, 0)
+            tx = make_tx(coins, outputs)
             for index in range(len(coins)):
-                set_witness(tx, index, self.discount_stack(script))
+                set_witness(tx, index, stack)
             return tx
 
-        def weights(tx):
-            base = len(tx.serialize_without_witness())
-            total = len(tx.serialize_with_witness())
-            discountable = len(tx.vin) * 200 * 2421
-            return 3 * base + total, 3 * base + total - discountable // 2, total
+        def tuned(coins, stack, excess):
+            """A spend whose block's raw weight is the limit plus about excess (base bytes count 4x)."""
+            target = limit + excess
+            raw = self.block_weights(self.build_block([spend(coins, stack, 1)]), 0)[0]
+            pads = max(1, (target - raw) // (4 * (len(pad) + 11)) + 1)
+            tail = len(pad)
+            for _ in range(3):
+                tx = spend(coins, stack, pads, bytes([OP_RETURN]) + bytes(tail - 1))
+                raw = self.block_weights(self.build_block([tx]), 0)[0]
+                if abs(raw - target) < 16:
+                    return tx
+                tail += (target - raw) // 4
+                assert 253 <= tail <= 0xffff, tail
+            raise AssertionError('could not tune the block weight: %d for %d' % (raw, target))
 
-        self.log.info('Items that only look like signatures get the v3 discount, by design (PQ-Signatures 3.5)')
-        fits = spend(coins_v3[:count], 180)
-        raw, discounted, size = weights(fits)
-        self.log.info('  size %d, weight %d, discounted %d', size, raw, discounted)
-        assert raw > limit, raw
-        assert discounted < limit, discounted
-        assert size < limit, size
+        self.log.info('B16: signature-sized items under an unknown script earn no discount')
+        tx = spend(coins_drop, [bytes([0x5a]) * 2421] * 200 + [drop_all], 180)
+        raw, as_if_discounted, size = self.block_weights(self.build_block([tx]), 17 * 200 * 2421 // 2)
+        self.log.info('  size %d, weight %d, discounted if it were a template %d', size, raw, as_if_discounted)
+        assert raw > limit and as_if_discounted < limit and size < limit, (raw, as_if_discounted, size)
+        self.reject_block([tx], 'bad-blk-weight', description='discount claimed by a non-template script')
 
-        self.log.info('Over the limit even after the discount')
-        over = spend(coins_v3[count:2 * count], 225)
-        raw, discounted, size = weights(over)
+        self.log.info('B16: a template earns its discount for at most m signatures')
+        tx = tuned(coins_one, self.signature_stack(one_of_16), (capped + full) // 2)
+        raw, discounted, size = self.block_weights(self.build_block([tx]), capped)
+        self.log.info('  weight %d, discounted %d (with 16 signatures counted: %d)', raw, discounted, raw - full)
+        assert discounted > limit > raw - full, (raw, discounted)
+        self.reject_block([tx], 'bad-blk-weight', description='discount on more signatures than the template needs')
+
+        self.log.info('Over the limit even after the template discount')
+        over = tuned(coins_v3[:17], self.signature_stack(template), 17 * full + 4000)
+        raw, discounted, size = self.block_weights(self.build_block([over]), 17 * full)
         self.log.info('  size %d, weight %d, discounted %d', size, raw, discounted)
-        assert discounted > limit, discounted
-        assert size < limit, size
+        assert discounted > limit and size < limit, (discounted, size)
         self.reject_mempool(over, 'tx-size', node=self.nodes[1])
         self.reject_block([over], 'bad-blk-weight', description='over weight after discount')
 
-        self.log.info('The same shape spending a witness-v5 coin gets no discount in ConnectBlock')
-        future = spend(coins_v5, 180)
-        raw, discounted, size = weights(future)
+        self.log.info('The same template stack spending a witness-v5 coin gets no discount in ConnectBlock')
+        future = tuned(coins_v5, self.signature_stack(template), 17 * full - 4000)
+        raw, discounted, size = self.block_weights(self.build_block([future]), 17 * full)
         self.log.info('  size %d, weight %d, shape discounted %d', size, raw, discounted)
-        assert raw > limit, raw
-        assert discounted < limit, discounted
+        assert raw > limit > discounted, (raw, discounted)
         self.reject_block([future], 'bad-blk-weight', description='discount claimed on a v5 coin')
 
         self.log.info('The discount does not lift the serialized size limit')
-        wide = spend(coins_v3[2 * count:], 0)
-        raw, discounted, size = weights(wide)
+        wide = spend(coins_v3[17:17 + wide_count], self.signature_stack(template), 0)
+        raw, discounted, size = self.block_weights(self.build_block([wide]), wide_count * full)
         self.log.info('  size %d, weight %d, discounted %d', size, raw, discounted)
-        assert size > limit, size
-        assert discounted < limit, discounted
+        assert size > limit > discounted, (size, discounted)
         self.reject_block([wide], 'bad-blk-size', description='over serialized size')
 
-        self.log.info('Positive control: the block under the discounted limit connects')
+        self.log.info('Positive control: a wallet-signed template spend just under the discounted limit connects')
+        holder = self.script_holder()
+        coin = self.fund([(holder.native, COIN // 10)])[0]
+        probe = make_tx([coin], [(self.outsider.native, COIN // 20)])
+        self.sign(probe, [0])
+        stack = get_witness(probe, 0)
+        script = bytes(stack[-1])
+        if script[-1] == OP_CHECKSIG:
+            required, keys = 1, 1
+        else:
+            required, keys = script[0] - OP_1 + 1, script[-2] - OP_1 + 1
+            assert script[-1] == OP_CHECKMULTISIG, script[:4].hex()
+        discount = (required * 2421 + keys * 1312) // 2
+        fits = tuned([coin], stack, discount // 2)
+        self.sign(fits, [0])
+        raw, discounted, size = self.block_weights(self.build_block([fits]), discount)
+        self.log.info('  weight %d, discounted %d, discount %d', raw, discounted, discount)
+        assert raw > limit > discounted, (raw, discounted)
         self.reject_mempool(fits, 'tx-size', node=self.nodes[1])
         self.accept_block([fits])
         tip = node.getblock(node.getbestblockhash())

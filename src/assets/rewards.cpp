@@ -499,7 +499,8 @@ bool BuildTransaction(
     //  Handle payouts using RVN differently from those using an asset
     if (p_rewardSnapshot.strDistributionAsset == "RVN") {
         // Check amount
-        CAmount curBalance = p_walletPtr->GetBalance();
+        // Bound PQ anchors are in the balance but can't fund a payout.
+        CAmount curBalance = p_walletPtr->GetAvailableBalance();
 
         if (p_walletPtr->GetBroadcastTransactions() && !g_connman) {
             mapRewardSnapshots[rewardSnapshotHash].nStatus = CRewardSnapshot::NETWORK_ERROR;

@@ -12,6 +12,7 @@ never produce it.
 import configparser
 from decimal import Decimal
 import hashlib
+from test_framework.ripemd160 import ripemd160 as _ripemd160
 import os
 
 from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
@@ -116,6 +117,9 @@ class RIP25AttacksTest(RavenTestFramework):
             tx.vin.append(CTxIn(COutPoint(int(coin['txid'], 16), coin['vout']), b'', 0xffffffff))
         recipient = attacker.getnewpqassetaddress()
         tx.vout.append(self.output_for(attacker, recipient, {'transfer': {name: 100}}))
+        # The attacker pins the destination, as every asset payment to a PQ address must,
+        # so the refusal comes from the narrow signature and not from the pin rule
+        tx.vout.append(self.output_for(attacker, recipient.split('|')[1], Decimal('0.00000001')))
         try:
             txid = attacker.sendrawtransaction(tx.serialize_with_witness().hex())
         except JSONRPCException as e:
@@ -210,12 +214,15 @@ class RIP25AttacksTest(RavenTestFramework):
         holder = node.getnewpqassetaddress()
         node.issue('WRAPROOT', 10, holder)
         self.mine()
+        # Anchor the owner, so WRAPROOT! traces back and the wallet builds the P2AH
+        node.sendtoaddress(holder.split('|')[1], 3)
+        self.mine()
         info = node.createassetauthaddress(1, ['WRAPROOT!'])
         preimage = bytes.fromhex(info['preimage'])
         program = hashlib.sha256(preimage).digest()
         redeem = bytes([0x54, 0x20]) + program
         # decodescript doesn't offer this address, so spell it out
-        redeem_hash = hashlib.new('ripemd160', hashlib.sha256(redeem).digest()).digest()
+        redeem_hash = _ripemd160(hashlib.sha256(redeem).digest())
         p2sh = node.decodescript((bytes([0xa9, 20]) + redeem_hash + bytes([0x87])).hex())['addresses'][0]
         txid = node.sendtoaddress(p2sh, 5)
         self.mine()

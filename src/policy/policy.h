@@ -12,7 +12,9 @@
 #include "script/interpreter.h"
 #include "script/standard.h"
 
+#include <set>
 #include <string>
+#include <vector>
 
 class CCoinsViewCache;
 class CTxOut;
@@ -83,6 +85,13 @@ static const unsigned int STANDARD_LOCKTIME_VERIFY_FLAGS = LOCKTIME_VERIFY_SEQUE
 CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFee);
 
 bool IsDust(const CTxOut& txout, const CFeeRate& dustRelayFee);
+
+/**
+ * RIP-25 post-quantum pins: the index of the first native witness v2/v3 output
+ * to each program that the same outputs also pay an asset to. A pin may carry
+ * any amount from 1 sat, so it is exempt from the dust rule.
+ */
+std::set<uint32_t> GetPQPinOutputIndexes(const std::vector<CTxOut>& vout);
 
 bool IsStandard(const CScript& scriptPubKey, txnouttype& whichType, const bool witnessEnabled = false);
 

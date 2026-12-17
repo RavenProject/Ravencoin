@@ -7,7 +7,8 @@
 
 A seeded generator runs random wallet operations across three nodes: holders of
 every kind (PQ key, owned and shared script, CLTV script, P2AH), issuance of every
-asset type, transfers, reissues, tags, freezes, anchors, ordinary sends,
+asset type, transfers, reissues, tags, freezes, funding of PQ addresses, pins
+(hand-built transactions pay their own; a pin moves only with its batch), ordinary sends,
 spendassetauth chains, refused operations, reorgs and restarts.
 
 Three independent views are compared after every block:
@@ -26,6 +27,7 @@ differ on every run.
 from collections import OrderedDict, defaultdict
 from decimal import Decimal
 import hashlib
+from test_framework.ripemd160 import ripemd160 as _ripemd160
 import os
 import random
 import re
@@ -44,6 +46,8 @@ OP_CHECKSIG = 0xac
 OP_CLTV = 0xb1
 RAW_FEE = Decimal('0.5')
 ANCHOR = Decimal('2')
+PIN = Decimal('0.00000001')
+BIG_PIN = Decimal('1.2')
 ONE = Decimal(1)
 
 FROZEN_REASON = 'bad-txns-restricted-asset-transfer-from-frozen-address'
@@ -54,7 +58,7 @@ HELD_PREFIX = {2: '5151', 3: '5153', 4: '5154'}
 
 
 def hash160(data):
-    return hashlib.new('ripemd160', hashlib.sha256(data).digest()).digest()
+    return _ripemd160(hashlib.sha256(data).digest())
 
 
 def base58_decode(text):
@@ -113,13 +117,14 @@ def describe_difference(old, new, prefix=''):
 
 class Coin:
     __slots__ = ('txid', 'n', 'value', 'hex', 'height', 'coinbase', 'addr',
-                 'name', 'amount', 'kind', 'version', 'program', 'holder_id')
+                 'name', 'amount', 'kind', 'version', 'program', 'holder_id', 'pinned')
 
     def __init__(self, txid, n, value, spk_hex, height, coinbase, addr):
         self.txid, self.n, self.value, self.hex = txid, n, value, spk_hex
         self.height, self.coinbase, self.addr = height, coinbase, addr
         self.name = self.amount = self.kind = self.program = self.holder_id = None
         self.version = 0
+        self.pinned = False  # an asset at a v2/v3 program, paid there with its pin after activation
 
     @property
     def outpoint(self):
@@ -182,6 +187,10 @@ class Scanner:
         self.utxo = {}
         self.assets = {}
         self.txids = {}
+        # (txid, version, program) -> (pin output index, frozenset of unspent batch output indexes), as
+        # src/consensus/pqanchorbind.cpp keeps it: each transaction paying assets to a PQ program pins them
+        # with its first RVN output there; the pin is free once its whole batch is spent
+        self.batches = {}
 
     def sync(self, node):
         count = node.getblockcount()
@@ -205,8 +214,13 @@ class Scanner:
         return coin
 
     def disconnect(self):
-        spent, created, txids = self.undo.pop()
+        spent, created, txids, pin_undo = self.undo.pop()
         self.hashes.pop()
+        for key, state in reversed(pin_undo):
+            if state is None:
+                self.batches.pop(key, None)
+            else:
+                self.batches[key] = state
         for outpoint in created:
             self.remove(outpoint)
         for coin in spent:
@@ -214,8 +228,79 @@ class Scanner:
         for txid in txids:
             del self.txids[txid]
 
+    @staticmethod
+    def native_program(coin):
+        """(version, program) of a native witness v2 or v3 output, or None."""
+        if len(coin.hex) == 68 and coin.hex[:4] in ('5220', '5320'):
+            return int(coin.hex[1]), coin.hex[4:]
+        return None
+
+    @staticmethod
+    def held_program(coin):
+        """(version, program) of an asset held by a v2 or v3 program (not P2AH), or None."""
+        if coin.name is not None and coin.version in (2, 3):
+            return coin.version, coin.program
+        return None
+
+    def apply_pins(self, txid, inputs, outs, height, pin_undo):
+        """ApplyPQAnchorBind: spent batch assets leave their batch, a spent pin ends it, new batches are pinned."""
+        activation = self.test.pq_height
+        if not activation or height < activation:
+            return
+
+        def put(key, state):
+            pin_undo.append((key, self.batches.get(key)))
+            self.batches[key] = state
+
+        for coin in inputs:
+            if coin.height < activation:
+                continue
+            held = self.held_program(coin)
+            place = held or self.native_program(coin)
+            if place is None:
+                continue
+            key = (coin.txid,) + place
+            if key not in self.batches:
+                continue
+            pin, linked = self.batches[key]
+            if held:
+                put(key, (pin, linked - {coin.n}))
+            elif coin.n == pin:
+                put(key, (pin, frozenset()))
+        pins, batches = {}, defaultdict(set)
+        for coin in outs:
+            native = self.native_program(coin)
+            if native and native not in pins:
+                pins[native] = coin.n
+            held = self.held_program(coin)
+            if held:
+                batches[held].add(coin.n)
+        for coin in outs:
+            held = self.held_program(coin)
+            if held and held in pins:
+                coin.pinned = True
+        for place, linked in batches.items():
+            if place in pins:
+                put((txid,) + place, (pins[place], frozenset(linked)))
+
+    def pin_batch(self, outpoint):
+        """The unspent batch outpoints of a live pin, or None if this coin isn't one."""
+        coin = self.utxo.get(outpoint)
+        if coin is None:
+            return None
+        native = self.native_program(coin)
+        if native is None:
+            return None
+        pin, linked = self.batches.get((coin.txid,) + native, (None, frozenset()))
+        if pin != coin.n or not linked:
+            return None
+        return {(coin.txid, n) for n in linked}
+
+    def is_live_pin(self, outpoint):
+        return self.pin_batch(outpoint) is not None
+
     def connect(self, block, height):
-        spent, created, txids = [], [], []
+        spent, created, txids, pin_undo = [], [], [], []
         for index, tx in enumerate(block['tx']):
             txids.append(tx['txid'])
             self.txids[tx['txid']] = height
@@ -247,8 +332,9 @@ class Scanner:
                 created.append(coin.outpoint)
                 outs.append(coin)
             self.check_conservation(tx['txid'], inputs, outs)
+            self.apply_pins(tx['txid'], inputs, outs, height, pin_undo)
         self.hashes.append(block['hash'])
-        self.undo.append((spent, created, txids))
+        self.undo.append((spent, created, txids, pin_undo))
 
     def decode_asset(self, coin, spk, height):
         raw = bytes.fromhex(coin.hex)
@@ -319,6 +405,7 @@ class Holder:
         self.nreq = 0
         self.knowers = set()  # wallets holding a P2AH's preimage, tracking it from the start
         self.late = set()     # wallets that learned it after coins arrived
+        self.learned_at = {}  # height at which each late wallet learned it: later coins it does see
         self.preimage = None
 
     @property
@@ -658,13 +745,23 @@ class RIP25ModelTest(RavenTestFramework):
         if not owners:
             return None
         if roots is None:
-            # Usually tokens this wallet can move, so spends can succeed
-            own = [n for n in owners if self.acct['W%d' % wallet][n] > 0 and all(c.version for c in self.scanner.coins(n))]
-            pool = own if own and self.rng.random() < 0.75 else owners
+            # Usually tokens this wallet can move, so spends can succeed. Signatories must trace back
+            # to a PQ owner placed with its pin, so mostly pick those; sometimes any, to check the refusal.
+            traceable = [n for n in owners if self.traces([n])]
+            own = [n for n in traceable if self.acct['W%d' % wallet][n] > 0 and all(c.version for c in self.scanner.coins(n))]
+            roll = self.rng.random()
+            pool = own if own and roll < 0.65 else traceable if traceable and roll < 0.9 else owners
             roots = self.rng.sample(pool, self.rng.randint(1, min(3, len(pool))))
         if nreq is None:
             nreq = self.rng.randint(1, len(roots))
         node = self.nodes[wallet]
+        if not self.p2ah_buildable(roots):
+            # A classic owner, or one not placed at a PQ program with a pin, can't be a signatory
+            fragments = ('does not trace back to a PQ-anchored owner',)
+            self.checked_refusal(wallet, 'p2ah-untraceable-create', node.createassetauthaddress, nreq, roots, fragments=fragments)
+            self.checked_refusal(wallet, 'p2ah-untraceable-add', node.addassetauthaddress, nreq, roots, fragments=fragments)
+            self.op_counts['p2ah-untraceable-refused'] += 1
+            return None
         info = node.createassetauthaddress(nreq, roots)
         existing = self.by_program.get(self.program_of(node, info['address']))
         if existing is not None:
@@ -692,6 +789,11 @@ class RIP25ModelTest(RavenTestFramework):
 
     def learn_p2ah(self, holder, wallet):
         """A wallet adding a P2AH that may already hold coins. Adding it twice must also work."""
+        if not self.p2ah_buildable(holder.roots):
+            # Its signatories stopped tracing back since it was built: adding it is refused now
+            self.checked_refusal(wallet, 'p2ah-learn-untraceable', self.nodes[wallet].addassetauthaddress, holder.nreq,
+                                 holder.roots, fragments=('does not trace back to a PQ-anchored owner',))
+            return False
         if wallet in holder.knowers or wallet in holder.late:
             accepted, _ = self.attempt('ok', 'p2ah-add-again', self.nodes[wallet].addassetauthaddress, holder.nreq, holder.roots)
             return accepted
@@ -700,6 +802,8 @@ class RIP25ModelTest(RavenTestFramework):
             # addassetauthaddress doesn't rescan: a coin already there stays invisible to this wallet
             has_coins = self.scanner.coins(program=holder.program) or self.scanner.native(holder.native_hex)
             (holder.late if has_coins else holder.knowers).add(wallet)
+            if has_coins:
+                holder.learned_at[wallet] = self.nodes[wallet].getblockcount()
         return accepted
 
     def random_holder(self, wallet=None, kinds=None):
@@ -733,6 +837,71 @@ class RIP25ModelTest(RavenTestFramework):
         if not account.startswith('W'):
             return None, None
         return int(account[1:]), self.by_program.get(coins[0].program)
+
+    # ---------------------------------------------------------------- authorization chains
+
+    def owner_place(self, name, overrides=None):
+        """Where consensus records an owner token: (version, program, pinned), or None if it has no record.
+        A token last moved before PQ activation has none; a classical coin after it is version 1. pinned:
+        placed at a v2/v3 program by a transaction that paid that program its pin."""
+        if overrides and name in overrides:
+            return overrides[name]
+        coins = self.scanner.coins(name)
+        if len(coins) != 1 or coins[0].height < self.pq_height:
+            return None
+        coin = coins[0]
+        return (coin.version, coin.program, coin.pinned) if coin.version else (1, None, False)
+
+    def traces(self, names, seed=(), overrides=None):
+        """Every name reaches an owner token placed at a PQ program with its pin, directly or through
+        P2AH vaults (src/consensus/authchain.cpp TraceMovers)."""
+        if not names:
+            return False
+        stack = set(seed)
+
+        def walk(owner, depth):
+            if owner in stack or depth > 64:
+                return False
+            place = self.owner_place(owner, overrides)
+            if place is None:
+                return False
+            version, program, pinned = place
+            if version in (2, 3):
+                return pinned
+            if version != 4:
+                return False
+            vault = self.by_program.get(program)
+            if vault is None or vault.kind != 'p2ah' or not vault.roots:
+                return False
+            stack.add(owner)
+            ok = all(walk(child, depth + 1) for child in vault.roots)
+            stack.discard(owner)
+            return ok
+
+        return all(walk(name, 0) for name in names)
+
+    def p2ah_buildable(self, roots):
+        """createassetauthaddress/addassetauthaddress refuse signatories that don't trace back."""
+        return all(self.traces([name]) for name in roots)
+
+    def deposit_expectation(self, name, dest, wallet=None):
+        """(expect, fragments) for placing owner token `name` at `dest`, or None if no rule applies.
+        wallet None means a raw transaction: it carries no preimage, so the chain must already know it."""
+        if dest is None or dest.kind != 'p2ah' or not name.endswith('!'):
+            return None
+        if name in dest.roots:
+            return 'refuse', ('requires moving this same token', 'bad-txns-assetauth-chain')
+        traced = self.traces(dest.roots, seed={name}, overrides={name: (4, dest.program, False)})
+        if wallet is None:
+            if not traced or dest.program not in self.revealed:
+                return 'refuse', ('bad-txns-assetauth-chain',)
+            return None
+        known = wallet in dest.knowers | dest.late or dest.program in self.revealed
+        if not traced:
+            return 'refuse', ('does not trace back', 'chain is not known', 'bad-txns-assetauth-chain')
+        if not known:
+            return 'either', ('chain is not known',)
+        return None
 
     # ---------------------------------------------------------------- invariants
 
@@ -1055,6 +1224,9 @@ class RIP25ModelTest(RavenTestFramework):
                 expect, fragments = 'either', ('verifier', 'qualifier', VERIFIER_REASON)
 
         self.fund(wallet, self.anchors_for(spendable))
+        deposit = self.deposit_expectation(name, dest, wallet) if state.kind == 'owner' else None
+        if deposit and expect != 'refuse':
+            expect, fragments = deposit
         if state.kind in ('qualifier', 'subqualifier'):
             args = [name, qty, dest.dest]
             accepted, result = self.attempt(expect, 'transferqualifier', node.transferqualifier, *args, fragments=fragments)
@@ -1071,6 +1243,8 @@ class RIP25ModelTest(RavenTestFramework):
         if not accepted:
             return False
         self.apply_move(account, name, qty, dest)
+        if state.kind == 'owner' and dest.kind == 'p2ah':
+            self.revealed.add(dest.program)
         if change is not None and change.account != account:
             # What came back as change is what the chosen inputs held beyond qty
             tx = node.getrawtransaction(result[0], True)
@@ -1128,6 +1302,8 @@ class RIP25ModelTest(RavenTestFramework):
             if not roots:
                 return False
             parent = self.make_p2ah(wallet, [self.rng.choice(roots)], 1)
+            if parent is None:
+                return True
         self.wallet_transfer(wallet, name, ONE, parent, label='nest')
         return True
 
@@ -1148,8 +1324,12 @@ class RIP25ModelTest(RavenTestFramework):
         reissuable = self.rng.random() < 0.8
         qty = self.random_quantity(units)
         dest = self.destination()
-        accepted, _ = self.attempt('ok', 'issue-root', self.nodes[wallet].issue, name, qty, dest.dest, '', units, reissuable)
+        expect, fragments = self.deposit_expectation(name + '!', dest, wallet) or ('ok', ())
+        accepted, _ = self.attempt(expect, 'issue-root', self.nodes[wallet].issue, name, qty, dest.dest, '', units, reissuable,
+                                   fragments=fragments)
         if accepted:
+            if dest.kind == 'p2ah':
+                self.revealed.add(dest.program)
             self.add_asset(AssetState(name, 'root', qty, units, reissuable, owner=name + '!'), dest)
             self.add_asset(AssetState(name + '!', 'owner', ONE, 0, False), dest)
             self.settle()
@@ -1183,8 +1363,12 @@ class RIP25ModelTest(RavenTestFramework):
         reissuable = self.rng.random() < 0.8
         qty = self.random_quantity(units)
         dest = self.destination()
-        accepted, _ = self.attempt('ok', 'issue-sub', self.nodes[wallet].issue, name, qty, dest.dest, '', units, reissuable)
+        expect, fragments = self.deposit_expectation(name + '!', dest, wallet) or ('ok', ())
+        accepted, _ = self.attempt(expect, 'issue-sub', self.nodes[wallet].issue, name, qty, dest.dest, '', units, reissuable,
+                                   fragments=fragments)
         if accepted:
+            if dest.kind == 'p2ah':
+                self.revealed.add(dest.program)
             self.add_asset(AssetState(name, 'sub', qty, units, reissuable, owner=name + '!'), dest)
             self.add_asset(AssetState(name + '!', 'owner', ONE, 0, False), dest)
             self.settle()
@@ -1465,10 +1649,33 @@ class RIP25ModelTest(RavenTestFramework):
         signed = node.signrawtransaction(raw)
         if not self.invariant(signed['complete'], 'spendable-coin-cannot-sign', lambda: '%s: %s' % (entry, signed.get('errors'))):
             return True
-        accepted, _ = self.attempt('ok', 'spend-coin', node.sendrawtransaction, signed['hex'])
+        expect, fragments = self.anchor_spend_expectation(entry['txid'], entry['vout'])
+        accepted, _ = self.attempt(expect, 'spend-coin', node.sendrawtransaction, signed['hex'], fragments=fragments)
         if accepted:
             self.settle()
         return True
+
+    def anchor_spend_expectation(self, txid, n, inputs=()):
+        """Spending a pin without every unspent asset of its batch is refused."""
+        batch = self.scanner.pin_batch((txid, n))
+        if batch is not None and not batch <= set(inputs):
+            self.op_counts['live-pin-spend-refused'] += 1
+            return 'refuse', ('bad-pq-pin-spend',)
+        return 'ok', ()
+
+    def pin_outputs(self, outputs, change, *dests):
+        """Hand-built transactions add a pin for each PQ program they pay an asset to: createrawtransaction
+        doesn't. Usually the wallet's 1 sat, sometimes a larger amount (consensus takes any) taken from
+        the change output, so later spends can pick a pin that pays a fee."""
+        for dest in dests:
+            if dest is None or dest.version not in (2, 3) or dest.anchor in outputs:
+                continue
+            amount = PIN
+            if self.rng.random() < 0.3 and outputs[change] - BIG_PIN >= Decimal('0.1'):
+                amount = BIG_PIN
+                outputs[change] -= BIG_PIN
+            outputs[dest.anchor] = amount
+        return outputs
 
     def op_spend_shared_rvn(self):
         """Spend plain RVN from a shared or timelocked script through raw signing."""
@@ -1477,16 +1684,21 @@ class RIP25ModelTest(RavenTestFramework):
             return False
         self.flush()
         holder = self.rng.choice(holders)
-        if not self.scanner.native(holder.native_hex):
+
+        def payers():
+            # A 1 sat pin can't pay the fee; a larger live pin can, and is refused alone
+            return [coin for coin in self.scanner.native(holder.native_hex) if coin.value > RAW_FEE]
+        if not payers():
             self.fund(self.rng.randrange(3), [holder.anchor])
-        coin = self.scanner.native(holder.native_hex)[0]
+        coin = self.rng.choice(payers())
         node = self.nodes[holder.signers[0]]
         raw = node.createrawtransaction([{'txid': coin.txid, 'vout': coin.n}],
                                         {self.spare_address[0]: coin.value - RAW_FEE})
         signed = self.sign_all(holder, raw)
         if not self.invariant(signed['complete'], 'shared-signing-incomplete', lambda: '%s %s' % (holder, signed.get('errors'))):
             return True
-        accepted, _ = self.attempt('ok', 'spend-shared-rvn', node.sendrawtransaction, signed['hex'])
+        expect, fragments = self.anchor_spend_expectation(coin.txid, coin.n)
+        accepted, _ = self.attempt(expect, 'spend-shared-rvn', node.sendrawtransaction, signed['hex'], fragments=fragments)
         if accepted:
             self.settle()
         return True
@@ -1521,7 +1733,12 @@ class RIP25ModelTest(RavenTestFramework):
         if dest is holder:
             dest = self.make_key(self.rng.randrange(3))
         self.fund(self.rng.randrange(3), [holder.anchor])
-        anchor = self.scanner.native(holder.native_hex)[0]
+        # Pay the funded-input rule with ordinary RVN, or sometimes with a pin that can pay the fee:
+        # a pin is only spendable along with every unspent asset of its batch
+        natives = [coin for coin in self.scanner.native(holder.native_hex) if coin.value > RAW_FEE]
+        pins = [coin for coin in natives if self.scanner.is_live_pin(coin.outpoint)]
+        ordinary = [coin for coin in natives if coin not in pins]
+        anchor = self.rng.choice(pins) if pins and self.rng.random() < 0.3 else (ordinary or natives)[0]
 
         node = self.nodes[holder.signers[0]]
         locktime = 0
@@ -1532,8 +1749,10 @@ class RIP25ModelTest(RavenTestFramework):
         inputs = [dict(txid=anchor.txid, vout=anchor.n, **sequence)]
         inputs += [dict(txid=coin.txid, vout=coin.n, **sequence) for coin in coins]
         outputs = {dest.dest: {'transfer': {name: num(qty)}}, self.spare_address[holder.signers[0]]: anchor.value - RAW_FEE}
+        self.pin_outputs(outputs, self.spare_address[holder.signers[0]], dest)
         if qty < total:
             outputs[holder.dest] = {'transfer': {name: num(total - qty)}}
+            self.pin_outputs(outputs, self.spare_address[holder.signers[0]], holder)
         raw = node.createrawtransaction(inputs, outputs, locktime)
 
         if holder.lock is not None and len(self.scanner.hashes) + 1 <= holder.lock:
@@ -1549,8 +1768,10 @@ class RIP25ModelTest(RavenTestFramework):
         if len(holder.signers) > 1 and self.rng.random() < 0.6:
             partial = self.nodes[holder.signers[0]].signrawtransaction(raw)
             if not partial['complete']:
+                # Asset rules (freezes, verifiers, auth chains) are checked before scripts
                 self.attempt('refuse', 'partial-signature', node.sendrawtransaction, partial['hex'],
-                             fragments=('mandatory-script-verify-flag-failed',))
+                             fragments=('mandatory-script-verify-flag-failed', FROZEN_REASON, VERIFIER_REASON,
+                                        'bad-txns-transfer-restricted-asset-that-is-gl', 'bad-txns-assetauth-chain'))
 
         signed = self.sign_all(holder, raw)
         if not self.invariant(signed['complete'], 'script-signing-incomplete',
@@ -1565,12 +1786,22 @@ class RIP25ModelTest(RavenTestFramework):
                 expect, fragments = 'refuse', ('bad-txns-transfer-restricted-asset-that-is-gl',)
             elif not self.verifier_passes(state.verifier, dest) or (qty < total and not self.verifier_passes(state.verifier, holder)):
                 expect, fragments = 'refuse', (VERIFIER_REASON,)
+        pin_expect, pin_fragments = self.anchor_spend_expectation(anchor.txid, anchor.n, [c.outpoint for c in coins])
+        if pin_expect == 'refuse':
+            # The pin goes to the spare address while an asset of its batch stays
+            expect, fragments = 'refuse', fragments + pin_fragments
+        elif self.scanner.is_live_pin(anchor.outpoint):
+            self.op_counts['pin-freed-with-batch'] += 1
+        if expect == 'ok' and state.kind == 'owner':
+            deposit = self.deposit_expectation(name, dest, None)
+            if deposit:
+                expect, fragments = deposit
         accepted, _ = self.attempt(expect, 'move-from-' + holder.kind, node.sendrawtransaction, signed['hex'], fragments=fragments)
         if accepted:
             self.apply_move(holder.account, name, qty, dest)
             if self.rng.random() < 0.3:
                 # A second spend of the same coins, fully signed, conflicts
-                outputs[self.spare_address[holder.signers[0]]] = anchor.value - RAW_FEE - Decimal('0.1')
+                outputs[self.spare_address[holder.signers[0]]] -= Decimal('0.1')
                 other = self.sign_all(holder, node.createrawtransaction(inputs, outputs, locktime))
                 self.attempt('refuse', 'conflict', node.sendrawtransaction, other['hex'], fragments=('txn-mempool-conflict',))
             self.settle()
@@ -1600,7 +1831,9 @@ class RIP25ModelTest(RavenTestFramework):
         holder = self.by_program.get(coin.program)
         if account == 'W%d' % wallet:
             return True, [holder.anchor]
-        if holder is not None and holder.kind == 'p2ah' and holder.anchor not in seen and wallet in holder.knowers:
+        # A wallet that learned the P2AH late sees only coins confirmed after it learned it
+        sees = holder is not None and (wallet in holder.knowers or coin.height > holder.learned_at.get(wallet, float('inf')))
+        if holder is not None and holder.kind == 'p2ah' and holder.anchor not in seen and sees:
             return self.reach(wallet, holder.roots, holder.nreq, seen | {holder.anchor})
         return False, []
 
@@ -1622,13 +1855,22 @@ class RIP25ModelTest(RavenTestFramework):
         node = self.nodes[wallet]
         reachable, anchors = self.reach(wallet, holder.roots, holder.nreq, {holder.anchor})
 
-        held = [name for name, amount in self.acct[holder.account].items() if amount > 0]
+        # A wallet that learned the P2AH late (addassetauthaddress doesn't rescan) only sees the
+        # coins that arrived after it learned it, and spendassetauth can only pick those
+        visible = self.acct[holder.account]
+        learned = None if wallet in holder.knowers else holder.learned_at.get(wallet, float('inf'))
+        if learned is not None:
+            visible = defaultdict(Decimal)
+            for coin in self.scanner.coins(program=holder.program):
+                if coin.height > learned:
+                    visible[coin.name] += coin.amount
+        held = [name for name, amount in visible.items() if amount > 0]
         outputs = {}
         move = None
         expect, fragments = 'ok', ()
         if held and self.rng.random() < 0.7:
             name = self.rng.choice(held)
-            total = self.acct[holder.account][name]
+            total = visible[name]
             qty = total if self.rng.random() < 0.3 else self.round_qty(name, total)
             dest = self.destination()
             if dest is holder:
@@ -1654,6 +1896,10 @@ class RIP25ModelTest(RavenTestFramework):
         if not reachable:
             expect, fragments = 'refuse', ('Wallet cannot authorize this spend',)
         self.fund(wallet, [holder.anchor] + anchors)
+        if move and expect != 'refuse' and self.assets[move[0]].kind == 'owner':
+            deposit = self.deposit_expectation(move[0], move[2], wallet)
+            if deposit:
+                expect, fragments = deposit
         funds = sum((c.value for c in self.scanner.native(holder.native_hex)), Decimal(0))
         if pay_to and funds <= rvn_out + RAW_FEE:
             del outputs[pay_to]
@@ -1670,8 +1916,11 @@ class RIP25ModelTest(RavenTestFramework):
         self.invariant(check.get('valid') is True, 'verifyassetauth-rejects-accepted-tx', lambda: str(check)[:400])
         self.invariant(len(result['owner_assets_moved']) >= holder.nreq, 'spendassetauth-too-few-owner-assets',
                        lambda: '%s moved %s' % (holder, result))
+        self.revealed.add(holder.program)
         if move:
             self.apply_move(holder.account, move[0], move[1], move[2])
+            if self.assets[move[0]].kind == 'owner' and move[2].kind == 'p2ah':
+                self.revealed.add(move[2].program)
         self.settle()
         return True
 
@@ -1684,11 +1933,15 @@ class RIP25ModelTest(RavenTestFramework):
             return False
         self.flush()
         first, second = self.rng.sample(own, 2)
+        # The first link's signatory has to trace back (placed with its pin); fund its holder to sign
+        self.fund(wallet, self.anchors_for(self.scanner.coins(first)))
         parent = self.make_p2ah(wallet, [first], 1)
-        if not self.wallet_transfer(wallet, second, ONE, parent, label='chain-link'):
+        if parent is None or not self.wallet_transfer(wallet, second, ONE, parent, label='chain-link'):
             return True
         self.flush()
         child = self.make_p2ah(wallet, [second], 1)
+        if child is None:
+            return True
         # An asset for the chain to guard
         names = [n for n in self.owned_names(wallet, lambda s: s.kind in ('root', 'sub', 'unique'))]
         if names and self.rng.random() < 0.6:
@@ -1912,11 +2165,18 @@ class RIP25ModelTest(RavenTestFramework):
         self.op_issue_root()
         return True
 
+    def free_native(self, holder):
+        """Ordinary RVN at the holder's program, able to pay the fee: not a pin that still holds a batch."""
+        natives = [coin for coin in self.scanner.native(holder.native_hex)
+                   if coin.value > RAW_FEE and not self.scanner.is_live_pin(coin.outpoint)]
+        return natives[0]
+
     def raw_asset_spend(self, wallet, name, anchor_holder, coins, output_qty, dest):
         node = self.nodes[wallet]
-        anchor = self.scanner.native(anchor_holder.native_hex)[0]
+        anchor = self.free_native(anchor_holder)
         inputs = [{'txid': anchor.txid, 'vout': anchor.n}] + [{'txid': c.txid, 'vout': c.n} for c in coins]
         outputs = {dest.dest: {'transfer': {name: num(output_qty)}}, self.spare_address[wallet]: anchor.value - RAW_FEE}
+        self.pin_outputs(outputs, self.spare_address[wallet], dest)
         return node.signrawtransaction(node.createrawtransaction(inputs, outputs))
 
     def reject_inflation(self):
@@ -1957,10 +2217,11 @@ class RIP25ModelTest(RavenTestFramework):
         thief_key = self.make_key(thief)
         self.fund(thief, [thief_key.anchor])
         node = self.nodes[thief]
-        anchor = self.scanner.native(thief_key.native_hex)[0]
+        anchor = self.free_native(thief_key)
         raw = node.createrawtransaction(
             [{'txid': anchor.txid, 'vout': anchor.n}, {'txid': coin.txid, 'vout': coin.n}],
-            {thief_key.dest: {'transfer': {name: num(coin.amount)}}, self.spare_address[thief]: anchor.value - RAW_FEE})
+            self.pin_outputs({thief_key.dest: {'transfer': {name: num(coin.amount)}},
+                              self.spare_address[thief]: anchor.value - RAW_FEE}, self.spare_address[thief], thief_key))
         signed = node.signrawtransaction(raw)
         self.checked_refusal(thief, 'theft', node.sendrawtransaction, signed['hex'], fragments=('bad-pq-asset-anchor',))
         # Control: the owner, with its own anchor, moves the same coin
@@ -1974,6 +2235,8 @@ class RIP25ModelTest(RavenTestFramework):
         return True
 
     def reject_reissue_without_owner(self):
+        # The owner's location comes from the chain: confirm what is pending first
+        self.flush()
         options = []
         for name, state in self.assets.items():
             if state.kind in ('root', 'sub') and state.reissuable:
@@ -2097,8 +2360,10 @@ class RIP25ModelTest(RavenTestFramework):
         target_height = height - depth + 1
         old = {}
         for h in range(target_height, height + 1):
-            for txid in node.getblock(node.getblockhash(h))['tx'][1:]:
-                old[txid] = node.getrawtransaction(txid)
+            # From the block itself: without -txindex, getrawtransaction can't find a confirmed
+            # transaction whose outputs are all spent
+            for tx in node.getblock(node.getblockhash(h), 2)['tx'][1:]:
+                old[tx['txid']] = tx['hex']
         self.log_op('reorg replacing %d blocks holding %d transactions' % (depth, len(old)))
         node.invalidateblock(node.getblockhash(target_height))
         node.generate(depth + 1)
@@ -2168,6 +2433,7 @@ class RIP25ModelTest(RavenTestFramework):
         for fork in ('pq_assets', 'transfer_script', 'assetauth', 'messaging_restricted'):
             assert forks[fork]['status'] == 'active', '%s not active: %s' % (fork, forks[fork])
         self.protected_height = forks['transfer_script']['since']
+        self.pq_height = forks['pq_assets']['since']
 
     def run_test(self):
         self.seed = self.options.model_seed
@@ -2185,6 +2451,8 @@ class RIP25ModelTest(RavenTestFramework):
         self.holders = []
         self.by_program = {}
         self.anchor_owner = {}
+        self.revealed = set()  # P2AH programs whose preimage the chain has seen
+        self.pq_height = 0
         self.assets = OrderedDict()
         self.acct = defaultdict(lambda: defaultdict(Decimal))
         self.tags = set()
@@ -2249,16 +2517,26 @@ class RIP25ModelTest(RavenTestFramework):
             op()
             self.op_counts['bootstrap'] += 1
         self.flush()
-        # Give each wallet a root of its own, then a P2AH it can actually spend
+        # Give each wallet a root of its own at a fresh holder (issued with its pin, so the owner token
+        # can sign for a P2AH), fund it, then a P2AH it can actually spend
+        fresh = []
         for wallet in range(3):
             name = self.new_name()
-            key = self.random_holder(wallet, ('key', 'script'))
+            key = self.make_key(wallet) if wallet != 1 else self.make_owned_script(wallet)
             self.attempt('ok', 'issue-root', self.nodes[wallet].issue, name, Decimal(1000), key.dest)
             self.add_asset(AssetState(name, 'root', Decimal(1000), 0, True, owner=name + '!'), key)
             self.add_asset(AssetState(name + '!', 'owner', ONE, 0, False), key)
+            fresh.append((wallet, name, key))
         self.mine()
-        for wallet in range(3):
-            self.make_p2ah(wallet)
+        for wallet, name, key in fresh:
+            self.fund(wallet, [key.anchor])
+            self.invariant(self.traces([name + '!']), 'fresh-anchored-owner-untraceable',
+                           lambda: '%s at %s, place %s' % (name, key, self.owner_place(name + '!')))
+        for wallet, name, key in fresh:
+            self.make_p2ah(wallet, [name + '!'], 1)
+        # A classic owner token can't be a signatory until it moves to a PQ holder with a pin
+        refused = self.make_p2ah(0, [fresh[0][1] + '!', 'LEGACYA!'], 1)
+        self.invariant(refused is None, 'p2ah-built-from-classic-owner', lambda: str(refused))
 
     def final_reindex(self):
         self.log.info('Restarting with -reindex: the UTXO set and asset data must rebuild to the same state')

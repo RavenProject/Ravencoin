@@ -361,6 +361,44 @@ BOOST_AUTO_TEST_CASE(address_solver_and_weight)
     BOOST_CHECK_EQUAL(discount, (2421 + 1312) * (PQ_WITNESS_SCALE_FACTOR - WITNESS_SCALE_FACTOR) / PQ_WITNESS_SCALE_FACTOR);
 }
 
+BOOST_AUTO_TEST_CASE(pq_discount_only_for_known_templates)
+{
+    const int64_t factor = PQ_WITNESS_SCALE_FACTOR - WITNESS_SCALE_FACTOR;
+    const auto discountFor = [](const std::vector<std::vector<unsigned char>>& stack) {
+        CMutableTransaction tx;
+        tx.vin.resize(1);
+        tx.vin[0].scriptWitness.stack = stack;
+        return GetPQScriptWitnessInputDiscount(CTransaction(tx).vin[0]);
+    };
+    const std::vector<unsigned char> sig(2421, 0x11), key(1312, 0x22), junk(2421, 0x33);
+    const auto bytes = [](const CScript& script) { return std::vector<unsigned char>(script.begin(), script.end()); };
+
+    // B16: a script with no key and ten 2421-byte junk items gets nothing.
+    const CScript drops = CScript() << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_2DROP << OP_TRUE;
+    std::vector<std::vector<unsigned char>> junkStack(10, junk);
+    junkStack.push_back(bytes(drops));
+    BOOST_CHECK_EQUAL(discountFor(junkStack), 0);
+
+    // Single key: one signature and one key, extra 2421-byte items are charged in full.
+    const CScript single = CScript() << key << OP_CHECKSIG;
+    BOOST_CHECK_EQUAL(discountFor({sig, bytes(single)}), (2421 + 1312) * factor / PQ_WITNESS_SCALE_FACTOR);
+    BOOST_CHECK_EQUAL(discountFor({junk, sig, junk, bytes(single)}), (2421 + 1312) * factor / PQ_WITNESS_SCALE_FACTOR);
+
+    // 2-of-3: at most two signatures and three keys.
+    const CScript multi = CScript() << OP_2 << key << key << key << OP_3 << OP_CHECKMULTISIG;
+    BOOST_CHECK_EQUAL(discountFor({{}, sig, sig, sig, sig, bytes(multi)}), (2 * 2421 + 3 * 1312) * factor / PQ_WITNESS_SCALE_FACTOR);
+
+    // Timelocked single key.
+    const CScript locked = CScript() << 500 << OP_CHECKLOCKTIMEVERIFY << OP_DROP << key << OP_CHECKSIG;
+    BOOST_CHECK_EQUAL(discountFor({sig, bytes(locked)}), (2421 + 1312) * factor / PQ_WITNESS_SCALE_FACTOR);
+
+    // Keys smuggled into a non-template script, or a key of the wrong size, get nothing.
+    const CScript smuggled = CScript() << key << OP_DROP << key << OP_CHECKSIG << OP_DROP << OP_TRUE;
+    BOOST_CHECK_EQUAL(discountFor({sig, bytes(smuggled)}), 0);
+    const CScript shortKey = CScript() << std::vector<unsigned char>(1311, 0x22) << OP_CHECKSIG;
+    BOOST_CHECK_EQUAL(discountFor({sig, bytes(shortKey)}), 0);
+}
+
 BOOST_AUTO_TEST_CASE(wallet_template_parser)
 {
     const CPQKey a = NewKey(), b = NewKey();

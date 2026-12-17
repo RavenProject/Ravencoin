@@ -36,6 +36,8 @@ ARGS = ['-assetindex', '-fallbackfee=0.0001', '-vbparams=pq_assets:0:99999999999
 PASSPHRASE = 'correct horse battery staple'
 UNLOCK_NEEDED = 'walletpassphrase'
 RVN_FEE = Decimal('0.1')
+# The wallet's default pin: the RVN output paid with an asset to a PQ address (src/consensus/pqanchorbind.h)
+PIN = Decimal('0.00000001')
 
 
 class RIP25WalletStatesTest(RIP25TestBase):
@@ -130,16 +132,25 @@ class RIP25WalletStatesTest(RIP25TestBase):
         key = node.getnewpqaddress()
         holder = node.getnewpqassetaddress()
         script = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
+        # The asset sits at its own script, so the plain RVN spends below don't touch
+        # its pin (only spendable along with the asset)
+        asset_script = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
         vault_name = 'WSLOCK'
         pubkey = node.getpqpubkey(key)
         assert_equal(len(pubkey), 2 * 1312)
-        vault = node.addassetauthaddress(1, [vault_name + '!'])['address']
         node.walletlock()
 
-        # Assets at a key and at a script, and coins for every spend
+        # Assets at a key and at a script. The issue pins the owner token at the key,
+        # so a P2AH naming that token traces back to a PQ-anchored owner. The 5 RVN
+        # at the key holder is ordinary RVN that signs for its assets.
         self.issue_to(vault_name, holder)
-        self.issue_to(vault_name + 'S', script['asset_destination'])
-        funding = funder.sendmany('', {key: 5, holder.split('|')[1]: 5, script['address']: 5, vault: 5})
+        self.issue_to(vault_name + 'S', asset_script['asset_destination'])
+        self.pay(holder.split('|')[1], 5)
+        node.walletpassphrase(PASSPHRASE, 600)
+        vault = node.addassetauthaddress(1, [vault_name + '!'])['address']
+        node.walletlock()
+        # Coins for every spend
+        funding = funder.sendmany('', {key: 5, script['address']: 5, vault: 5})
         funder.generate(1)
         self.sync()
 
@@ -214,14 +225,17 @@ class RIP25WalletStatesTest(RIP25TestBase):
         assert_equal(node.listmyassets(name), {})
 
         node = find()
+        # The 7 paid, and the 1 sat pin the funder's issue paid to the program with the asset
         unspent = node.listunspent(1, 9999999, [info['address']])
-        assert_equal(len(unspent), 1)
-        assert_equal(unspent[0]['amount'], 7)
-        assert_equal(unspent[0]['spendable'], True)
+        assert_equal(sorted(coin['amount'] for coin in unspent), [PIN, 7])
+        assert_equal([coin['spendable'] for coin in unspent], [True, True])
         assert_equal(node.listmyassets(name)[name], 10)
         assert_equal(node.listmyassets(name + '!')[name + '!'], 1)
 
         self.log.info('And what it found can be spent')
+        # The 7 at the program signs for the asset and goes back to the program in full
+        # (after its new pin), so the fee comes from another coin of the wallet
+        self.pay(node.getnewpqaddress(), 1)
         recipient = self.nodes[0].getnewpqassetaddress()
         node.transfer(name, 3, recipient)
         self.mine_all()
@@ -257,11 +271,13 @@ class RIP25WalletStatesTest(RIP25TestBase):
         script = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
         self.issue_to(tag + 'K', key_dest)
         self.issue_to(tag + 'S', script['asset_destination'])
-        vault = node.addassetauthaddress(1, [tag + 'K!'])
-        funder.sendmany('', {key_dest.split('|')[1]: 5, script['address']: 5, vault['address']: 5})
+        # The issues pinned the owner tokens, so the P2AH naming the key's token traces
+        # back to a PQ-anchored owner. Ordinary RVN at each holder signs later spends.
+        funder.sendmany('', {key_dest.split('|')[1]: 5, script['address']: 5})
         funder.generate(1)
         self.sync()
-        funder.sendmany('', {key_dest.split('|')[1]: 2, script['address']: 2})
+        vault = node.addassetauthaddress(1, [tag + 'K!'])
+        funder.sendmany('', {key_dest.split('|')[1]: 2, script['address']: 2, vault['address']: 5})
         funder.generate(1)
         self.sync()
         return {'key_dest': key_dest, 'script': script, 'vault': vault['address'], 'tag': tag}
@@ -404,11 +420,14 @@ class RIP25WalletStatesTest(RIP25TestBase):
 
     def test_p2sh_wrapped(self, version):
         node = self.nodes[0]
+        # The asset destination of the same program, for the anchor check at the end
         if version == 2:
-            program_spk = bytes.fromhex(node.validateaddress(node.getnewpqaddress())['scriptPubKey'])
+            destination_asset = node.getnewpqassetaddress()
+            program_spk = bytes.fromhex(node.validateaddress(destination_asset.split('|')[1])['scriptPubKey'])
         else:
-            program_spk = bytes.fromhex(node.validateaddress(
-                node.addpqmultisigaddress(1, [node.getnewpqaddress()])['address'])['scriptPubKey'])
+            multisig = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
+            destination_asset = multisig['asset_destination']
+            program_spk = bytes.fromhex(node.validateaddress(multisig['address'])['scriptPubKey'])
         assert_equal(program_spk[0], 0x50 + version)
         # decodescript doesn't offer a P2SH for a v2 or v3 program (see its help and
         # feature_rip25_rpc_matrix.py), since the wallet only spends the wrapped form after
@@ -444,13 +463,29 @@ class RIP25WalletStatesTest(RIP25TestBase):
         self.sync()
         assert_equal(node.getrawtransaction(node.decoderawtransaction(signed['hex'])['txid'], True)['confirmations'], 1)
 
-        self.log.info('A wrapped input is not an anchor, so it cannot move an asset')
-        destination_asset = node.getnewpqassetaddress()
+        self.log.info('A wrapped input of the same program is not a funded anchor, so it cannot move an asset')
         name = 'WSWRAP%d' % version
-        node.issue(name, 10, destination_asset)
+        issue = node.issue(name, 10, destination_asset)[0]
         node.generate(1)
         assert_equal(node.listmyassets(name)[name], 10)
-        assert_raises_rpc_error(-25, 'funded matching PQ anchor', node.transfer, name, 1, node.getnewpqassetaddress())
+        wrapped = node.sendtoaddress(p2sh, 4)
+        node.generate(1)
+        self.sync()
+        vout, value = self.out_index(wrapped, p2sh)
+        raw = node.createrawtransaction(
+            [{'txid': issue, 'vout': self.asset_out(issue, name)}, {'txid': wrapped, 'vout': vout}],
+            {node.getnewpqassetaddress(): {'transfer': {name: 10}}, node.getnewaddress(): value - RVN_FEE})
+        signed = node.signrawtransaction(raw)
+        assert_equal(signed['complete'], True)
+        assert_raises_rpc_error(-26, 'bad-pq-asset-anchor', node.sendrawtransaction, signed['hex'])
+        # Spend the wrapped coin by hand: left in the wallet, coin selection would pick it, and
+        # the wallet's fee estimate doesn't cover a P2SH-wrapped PQ input
+        raw = node.createrawtransaction([{'txid': wrapped, 'vout': vout}], {node.getnewaddress(): value - RVN_FEE})
+        node.sendrawtransaction(node.signrawtransaction(raw)['hex'])
+        # The wallet's issue paid the native pin with the asset, so the wallet's transfer works
+        node.transfer(name, 1, node.getnewpqassetaddress())
+        node.generate(1)
+        self.sync()
 
     # Refused and abandoned --------------------------------------------------
 
@@ -461,9 +496,11 @@ class RIP25WalletStatesTest(RIP25TestBase):
         self.issue_to(name, holder)
         before = self.snapshot(node)
 
-        self.log.info('A transfer with no funded anchor is refused and leaves no trace')
+        # The wallet's issue paid the pin with the asset, so a transfer is refused here
+        # only for more of the asset than the wallet holds
+        self.log.info('A refused transfer leaves no trace')
         destination = node.getnewpqassetaddress()
-        assert_raises_rpc_error(-25, 'funded matching PQ anchor', node.transfer, name, 1, destination)
+        assert_raises_rpc_error(None, 'Insufficient asset funds', node.transfer, name, 11, destination)
         assert_equal(self.snapshot(node), before)
 
         self.log.info('A raw transaction the mempool refuses leaves no trace')
@@ -477,9 +514,11 @@ class RIP25WalletStatesTest(RIP25TestBase):
         anchor_vout, anchor_value = self.out_index(funding, address)
         raw = node.createrawtransaction(
             [{'txid': asset_tx['txid'], 'vout': asset_vout}, {'txid': funding, 'vout': anchor_vout}],
-            {destination: {'transfer': {name: 11}}, node.getnewpqaddress(): anchor_value - RVN_FEE})
+            {destination: {'transfer': {name: 11}}, destination.split('|')[1]: PIN,
+             node.getnewpqaddress(): anchor_value - RVN_FEE})
         signed = node.signrawtransaction(raw)
         assert_equal(signed['complete'], True)
+        # Pinned like any asset payment to a PQ address, so the refusal is for the amount alone
         assert_raises_rpc_error(-26, 'bad-tx-inputs-outputs-mismatch', node.sendrawtransaction, signed['hex'])
         assert_equal(self.snapshot(node), before)
         self.log.info('A second refused broadcast, of a coin the wallet then spends properly')
@@ -506,19 +545,22 @@ class RIP25WalletStatesTest(RIP25TestBase):
         address = holder.split('|')[1]
         name = 'WSABANDON'
         self.issue_to(name, holder)
-        funder.sendmany('', {address: 8})
+        # The funder's issue paid a 1 sat pin to the holder with the asset: only a
+        # spend of its batch can use it. The 8 sent afterwards is ordinary RVN, and so is the
+        # free coin. getbalance counts all of it.
+        funder.sendmany('', {address: 8, node.getnewpqaddress(): 3})
         funder.generate(1)
         self.sync()
         before = self.snapshot(node)
         assert_equal(node.listmyassets(name)[name], 10)
-        assert_equal(Decimal(before['balance']), 8)
+        assert_equal(Decimal(before['balance']), 11 + PIN)
 
         self.log.info('An RVN send that was never broadcast, then abandoned')
         recipient = funder.getnewpqaddress()
         txid = node.sendtoaddress(recipient, 1)
         assert txid not in node.getrawmempool()
         spent_state = self.snapshot(node)
-        assert Decimal(spent_state['balance']) < 8
+        assert Decimal(spent_state['balance']) < 11
         node.abandontransaction(txid)
         assert_equal(self.snapshot(node), before)
 
@@ -577,16 +619,20 @@ class RIP25WalletStatesTest(RIP25TestBase):
         self.sign(payment, [0])
         self.sign(conflict, [0])
         asset_txid = first.transfer(name, 2, destination)[0]
+        # The transfer pins the asset it pays to the shared script
+        anchors = [out for out in first.getrawtransaction(asset_txid, True)['vout']
+                   if address in out['scriptPubKey'].get('addresses', []) and 'asset' not in out['scriptPubKey']]
+        assert_equal(len(anchors), 1)
         first.sendrawtransaction(payment.serialize_with_witness().hex())
         sync_mempools([first, second])
-        self.log.info('Both see the unconfirmed payment')
+        self.log.info('Both see the unconfirmed payment and pin')
         assert_equal(seen(first), seen(second))
-        assert_equal(len(seen(first)), 2)
+        assert_equal(len(seen(first)), 3)
         self.nodes[0].generate(1)
         sync_blocks([first, second])
         confirmed = seen(first)
         assert_equal(confirmed, seen(second))
-        assert_equal(len(confirmed), 2)
+        assert_equal(len(confirmed), 3)
         assert_equal(second.gettransaction(asset_txid, True)['confirmations'], 1)
         block = first.getbestblockhash()
 

@@ -306,12 +306,16 @@ class AssetAuthStressTest(RavenTestFramework):
         assert_equal("active", info['bip9_softforks']['pq_assets']['status'])
 
     def issue_root(self, name, quantity=100):
-        """Issue an asset whose owner token sits at a PQ key of node 0. The
-        name may be given with or without the owner tag."""
+        """Issue an asset whose owner token sits at a PQ key of node 0, and anchor
+        that key: a P2AH can only be built from owners at an anchored PQ program.
+        The name may be given with or without the owner tag."""
         n0 = self.nodes[0]
         base = name.rstrip("!")
         holder = n0.getnewpqassetaddress()
         n0.issue(base, quantity, holder)
+        n0.generate(1)
+        self.sync_all()
+        n0.sendtoaddress(holder.split('|')[1], 2)
         n0.generate(1)
         self.sync_all()
         self.holders[base] = holder
@@ -785,6 +789,11 @@ class AssetAuthStressTest(RavenTestFramework):
         self.move_asset(rec_c, 1, user_sink)
         self.move_asset(cust_c, 1, user_sink)
         self.move_asset(vault_c, 1, user_sink)
+        # The user keeps those keys anchored, so the vaults naming them still trace
+        # back to a PQ-anchored owner and can receive the seized admin token
+        n0.sendtoaddress(user_sink.split('|')[1], 2)
+        n0.generate(1)
+        self.sync_all()
 
         seizure_asset_dest = n1.getnewpqassetaddress()
         seizure_admin_dest = recovery_p2ah['address']

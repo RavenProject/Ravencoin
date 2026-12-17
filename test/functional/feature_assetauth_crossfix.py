@@ -2,11 +2,14 @@
 # Cross-validation fix regressions (F-02, F-03, F-05, F-08)
 #
 # RIP-25 model: P2AH is native witness v4, assets go to protected destinations
-# and authorization must root at a protected owner token at a PQ key or script.
+# and authorization must root at a protected owner token placed at a PQ key or
+# script together with its pin (RVN to the same program in the same tx; see
+# src/consensus/pqanchorbind.h). The wallet adds pins; raw txs must add them.
 import json
 from test_framework.test_framework import RavenTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, connect_nodes, sync_blocks, sync_mempools
 
+PIN = 0.00000001
 ACTIVATION_ARGS = ['-assetindex', '-addressindex', '-spentindex', '-fallbackfee=0.0001',
                    '-vbparams=pq_assets:0:999999999999']
 
@@ -23,17 +26,21 @@ class CrossFixTest(RavenTestFramework):
         self.sync_all()
 
     def issue_root(self, name, quantity=10):
-        """Issue an asset whose owner token sits at a PQ key of node 0."""
+        """Issue an asset whose owner token sits at a PQ key of node 0 (the issue
+        pays its pin; a P2AH can only be built from owners placed at a PQ
+        program with their pin), and give that key ordinary RVN."""
         holder = self.nodes[0].getnewpqassetaddress()
         self.nodes[0].issue(name, quantity, holder)
+        self.mine()
+        self.nodes[0].sendtoaddress(holder.split('|')[1], 2)
         self.mine()
         self.holders[name] = holder
         self.holders[name + '!'] = holder
         return holder
 
     def fund_anchors(self, *assets):
-        """Fund PQ holder anchors in one transaction, right before use: ordinary
-        sends can spend anchors."""
+        """Give PQ holders ordinary RVN (the signer for their moves) in one
+        transaction, right before use: ordinary sends may spend it."""
         self.nodes[0].sendmany('', {self.holders[asset].split('|')[1]: 2 for asset in assets})
         self.mine()
 
@@ -69,6 +76,7 @@ class CrossFixTest(RavenTestFramework):
         # Single-node scope: propagation noise is irrelevant to the
         # history-dependence assertion being made here.
         n0 = self.nodes[0]
+        self.issue_root("DETW")
         p2ah = n0.addassetauthaddress(1, ["DETW!"])['address']
 
         n0.sendtoaddress(p2ah, 0.5)
@@ -122,9 +130,12 @@ class CrossFixTest(RavenTestFramework):
         for name in ("XAA", "XBB", "XCC"):
             self.issue_root(name)
 
-        # move XAA! away so only XBB!/XCC! remain key-held
+        # move XAA! away so only XBB!/XCC! remain key-held. The transfer pins it
+        # at the other wallet's key, so XAA! still traces back and the P2AH can
+        # name it.
         self.fund_anchors("XAA!")
-        n0.transfer("XAA!", 1, n1.getnewpqassetaddress())
+        away = n1.getnewpqassetaddress()
+        n0.transfer("XAA!", 1, away)
         self.mine()
 
         p2ah = n0.addassetauthaddress(2, ["XAA!", "XBB!", "XCC!"])['address']  # sorted, 2-of-3
@@ -156,8 +167,11 @@ class CrossFixTest(RavenTestFramework):
         y_pre = n0.addassetauthaddress(1, ["CQA!", "CQB!"])
         t_pre = n0.addassetauthaddress(2, ["PQB!", "PQA!"])
         self.fund_anchors("CQA!", "PQB!", "OVFA")
-        n0.transfer("CQA!", 1, n1.getnewpqassetaddress())
+        away = n1.getnewpqassetaddress()
+        n0.transfer("CQA!", 1, away)
         self.mine()
+        # Every name in y_pre has to trace back for PQB! to be placed there:
+        # CQA! arrived at `away` with its pin
         self.fund_anchors("PQB!", "OVFA")
         n0.transfer("PQB!", 1, y_pre['address'])
         self.mine()
@@ -174,10 +188,18 @@ class CrossFixTest(RavenTestFramework):
         print("T-X4 alternative candidate inside parent chain: OK")
 
         # shape 2: two sibling p2ah links share ONE key-held root.
-        # KRA! sits at x1, which only KRA! itself can authorize (a dead end the
-        # resolver has to back out of), so both links rest on key-held KRB!.
-        # A wallet that knows x1's preimage refuses the deposit, so it learns it afterwards.
-        x1 = n0.createassetauthaddress(1, ["KRA!"])['address']
+        # KRA! sits at x1, which only KRC! can authorize, and KRC! is pinned in
+        # the other wallet: a dead end the resolver has to back out of, so both
+        # links rest on key-held KRB!. (A vault holding the token it names would be
+        # a loop, which consensus refuses outright.)
+        krc_holder = n1.getnewpqassetaddress()
+        n1.issue("KRC", 10, krc_holder)
+        self.sync_all()
+        self.mine()
+        n1.sendtoaddress(krc_holder.split('|')[1], 2)
+        self.sync_all()
+        self.mine()
+        x1 = n0.addassetauthaddress(1, ["KRC!"])['address']
         x2 = n0.addassetauthaddress(1, ["KRB!", "KRA!"])['address']
         tgt = n0.addassetauthaddress(2, ["LKA!", "LKB!"])['address']
         for asset, dest, quantity in (("KRA!", x1, 1),    # single KRA! token deposited at x1
@@ -187,7 +209,6 @@ class CrossFixTest(RavenTestFramework):
             self.fund_anchors(asset)
             n0.transfer(asset, quantity, dest)
             self.mine()
-        n0.addassetauthaddress(1, ["KRA!"])
 
         self.fund_anchors("KRB!")
         r2 = n0.spendassetauth(tgt, {n1.getnewpqassetaddress(): {'transfer': {'OVFB': 6}}})
@@ -203,8 +224,8 @@ class CrossFixTest(RavenTestFramework):
     # no address spelling, so inputs show it as a "p2ah-index:" label.
     def t_spent_index_consumers(self):
         n0 = self.nodes[0]
-        p2ah = n0.addassetauthaddress(1, ["SIDA!"])['address']
         self.issue_root("SIDA", 50)
+        p2ah = n0.addassetauthaddress(1, ["SIDA!"])['address']
         fund_rvn = n0.sendtoaddress(p2ah, 1.5)
         blk_fund_rvn = n0.generate(1)[0]
         self.sync_all()
@@ -242,21 +263,24 @@ class CrossFixTest(RavenTestFramework):
     # choice is a v3 PQ script root.
     def t_signer_sighash_gate(self):
         n0, n1 = self.nodes[0], self.nodes[1]
-        p2ah = n0.addassetauthaddress(1, ["SGW!"])['address']
         script = n0.addpqmultisigaddress(1, [n0.getnewpqaddress()])
         n0.issue("SGW", 30, script['asset_destination'])
         self.mine()
         n0.sendtoaddress(script['address'], 5)
         self.mine()
+        # SGW! sits at a PQ script with its pin, so a P2AH can name it
+        p2ah = n0.addassetauthaddress(1, ["SGW!"])['address']
         n0.transfer("SGW", 8, p2ah)
         self.mine()
         funding = n0.sendtoaddress(script['address'], 5)
         self.mine()
 
-        # locate the three inputs: the P2AH-held asset, the owner token and its v3 anchor
+        # locate the three inputs: the P2AH-held asset, the owner token and
+        # ordinary RVN at the v3 script (its PQ signer; not one of its pins)
         p2ah_utxo = [u for u in n0.listassetauthutxos(p2ah) if 'asset' in u][0]
         owner_out = n0.listmyassets("SGW!", True)["SGW!"]["outpoints"][0]
-        anchor = n0.listunspent(1, 9999999, [script['address']])[0]
+        anchor = [u for u in n0.listunspent(1, 9999999, [script['address']])
+                  if u['txid'] == funding][0]
 
         dest = n1.getnewpqassetaddress()
         change_amt = round(float(anchor['amount']) - 0.5, 8)
@@ -266,10 +290,13 @@ class CrossFixTest(RavenTestFramework):
             {"txid": owner_out['txid'], "vout": owner_out['vout']},
             {"txid": anchor['txid'], "vout": int(anchor['vout'])},
         ]
+        # createrawtransaction adds no pins: the recipient gets a 1 sat pin,
+        # and the RVN change to the script is the pin for SGW!'s new batch
         outputs = {
             dest: {"transfer": {"SGW": 8}},
+            dest.split('|')[1]: PIN,
             script['asset_destination']: {"transfer": {"SGW!": 1}},
-            script['address']: change_amt,
+            script['address']: round(change_amt - PIN, 8),
         }
         raw_unsigned = n0.createrawtransaction(inputs, outputs)
 
@@ -304,9 +331,9 @@ class CrossFixTest(RavenTestFramework):
     # historical type-3 representation must not depend on the current tip.
     def t_deep_asset_reorg(self):
         n0 = self.nodes[0]
+        self.issue_root("DPA", 40)
         p2ah = n0.addassetauthaddress(1, ["DPA!"])['address']
         program = n0.validateaddress(p2ah)['scriptPubKey'][4:]
-        self.issue_root("DPA", 40)
         n0.sendtoaddress(p2ah, 1.5)
         self.mine()
         self.fund_anchors("DPA")

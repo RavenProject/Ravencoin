@@ -363,8 +363,19 @@ bool CheckTransaction(const CTransaction& tx, CValidationState &state, bool fChe
         }
     }
 
-    // Check for Add Tag Burn Fee
-    if (nCountAddTagOuts) {
+    // Check for Add Tag Burn Fee. The burn must match the number of tags
+    // exactly, and a context-free block check doesn't count typed (P2AH) tags,
+    // so it leaves a transaction holding one to ContextualCheckBlock.
+    bool fDeferredTypedTag = false;
+    if (fContextFreeBlockCheck) {
+        for (const auto& txout : tx.vout) {
+            if (txout.scriptPubKey.IsTypedNullAssetTxDataScript()) {
+                fDeferredTypedTag = true;
+                break;
+            }
+        }
+    }
+    if (nCountAddTagOuts && !fDeferredTypedTag) {
         if (!tx.CheckAddingTagBurnFee(nCountAddTagOuts))
             return state.DoS(100, false, REJECT_INVALID, "bad-txns-tx-doesn't-contain-required-burn-fee-for-adding-tags");
     }

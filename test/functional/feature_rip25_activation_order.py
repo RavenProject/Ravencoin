@@ -26,10 +26,11 @@ import shutil
 import time
 
 from test_framework.address import byte_to_base58
-from test_framework.messages import COIN
+from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
+from test_framework.messages import COIN, CTxOut
 from test_framework.rip25 import (
-    HOLD_KEY, HOLD_SCRIPT, Holder, OP_DROP, OP_RVN_ASSET, RIP25TestBase, make_tx, p2ah_holder_for,
-    preimage_bytes, push, set_witness, sha256, transfer_payload, tx_coin)
+    HOLD_KEY, HOLD_SCRIPT, Holder, OP_1, OP_3, OP_DROP, OP_RVN_ASSET, RIP25TestBase, make_tx as _make_tx, native_spk,
+    p2ah_holder_for, preimage_bytes, push, set_witness, sha256, transfer_payload, tx_coin)
 from test_framework.script import hash160
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -47,6 +48,52 @@ NO_ANCHOR = 'bad-pq-asset-anchor'
 RESERVED = 'Witness version reserved for soft-fork upgrades'
 
 
+PIN = 1  # the wallet's default pin, exempt from the dust rule
+
+
+def pq_asset_program(script):
+    """(version, program) of an asset output held at a PQ key (v2) or script (v3), the
+    form consensus pins (GetPQAssetProgramVersion), else None."""
+    script = bytes(script)
+    if not (len(script) >= 26 + 1 + 4 + 32 and script[0] == OP_1 and script[1] in (OP_1, OP_3) and
+            script[2] == 20 and script[23] == OP_DROP and script[24] == OP_DROP and script[25] == OP_RVN_ASSET):
+        return None
+    start, size = 27, script[26]
+    if size == 0x4c:
+        start, size = 28, script[27]
+    if size < 4 or size > 0xff or start + size + 32 != len(script) or script[start:start + 3] != b'rvn':
+        return None
+    return (2 if script[1] == OP_1 else 3), script[-32:]
+
+
+def pq_pins(outputs):
+    """(script, amount) pins for the PQ programs (witness v2/v3, not P2AH) that these
+    outputs pay an asset to without paying them RVN (bad-pq-pin-missing otherwise)."""
+    scripts = {bytes(script) for script, _ in outputs}
+    pins = []
+    for script, _ in outputs:
+        held = pq_asset_program(script)
+        if held:
+            pin = native_spk(*held)
+            if pin not in scripts and pin not in pins:
+                pins.append(pin)
+    return [(pin, PIN) for pin in pins]
+
+
+# Whether native PQ outputs (pins) may be built: bit 12 active. Set by the test.
+PINS_ALLOWED = [lambda: True]
+
+
+def make_tx(inputs, outputs, locktime=0, pins=True):
+    """test_framework.rip25.make_tx, with the pin each PQ asset destination needs
+    appended after the given outputs (so their indexes stay), paid from the fee.
+    No pins before bit 12, where a native PQ output is itself premature."""
+    outputs = list(outputs)
+    if pins and PINS_ALLOWED[0]():
+        outputs += pq_pins(outputs)
+    return _make_tx(inputs, outputs, locktime)
+
+
 class RIP25ActivationOrderTest(RIP25TestBase):
     def set_test_params(self):
         self.setup_clean_chain = True
@@ -57,9 +104,40 @@ class RIP25ActivationOrderTest(RIP25TestBase):
         # Each node is its own chain, so they are never connected
         self.setup_nodes()
 
+    def build_block(self, txs=(), coinbase_outputs=(), node=None, parent=None, time_offset=1, pins=True):
+        """RIP25TestBase.build_block, plus the pins coinbase asset outputs at a PQ address
+        need, paid from the subsidy."""
+        node = node or self.main_node
+        parent = parent or node.getbestblockhash()
+        header = node.getblockheader(parent)
+        self.block_counter += 1
+        coinbase = create_coinbase(header['height'] + 1)
+        coinbase.vin[0].scriptSig = bytes(coinbase.vin[0].scriptSig) + push(self.block_counter.to_bytes(4, 'little'))
+        outputs = list(coinbase_outputs)
+        if pins and PINS_ALLOWED[0]():
+            extra = pq_pins(outputs)
+            coinbase.vout[0].nValue -= sum(amount for _, amount in extra)
+            outputs += extra
+        for script, amount in outputs:
+            coinbase.vout.append(CTxOut(amount, script))
+        coinbase.rehash()
+        block = create_block(int(parent, 16), coinbase, header['time'] + time_offset)
+        block.nVersion = header['version']
+        for tx in txs:
+            tx.rehash()
+            block.vtx.append(tx)
+        if any(not tx.wit.is_null() for tx in block.vtx[1:]):
+            add_witness_commitment(block)
+        else:
+            block.hashMerkleRoot = block.calc_merkle_root()
+        block.solve()
+        return block
+
     def run_test(self):
         self.init_rip25()
         self.queue_nodes = []
+        PINS_ALLOWED[0] = lambda: self.main_node.getblockchaininfo()['bip9_softforks'].get(
+            'pq_hybrid', {}).get('status') == 'active'
         self.t0 = int(time.time()) + 1000000
         self.make_keys()
         self.make_base_chain()
@@ -96,11 +174,22 @@ class RIP25ActivationOrderTest(RIP25TestBase):
         address = node.getnewpqaddress()
         program = bytes.fromhex(node.validateaddress(address)['scriptPubKey'])[2:]
         self.key = Holder(HOLD_KEY, program, address=address)
+        # A key that only ever holds RVN. self.key holds assets and anchors, so its
+        # RVN is bound and an unsigned spend of it hits the bind rule first (and
+        # likewise self.script, below)
+        address = node.getnewpqaddress()
+        program = bytes.fromhex(node.validateaddress(address)['scriptPubKey'])[2:]
+        self.rvn_key = Holder(HOLD_KEY, program, address=address)
         self.protected_destination = byte_to_base58(hash160(program), 111) + '|' + address
         result = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
         script = bytes.fromhex(result['witness_script'])
         self.script = Holder(HOLD_SCRIPT, sha256(script), result['asset_destination'], script=script,
                              address=result['address'])
+        # Likewise a script that only ever holds RVN
+        result = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
+        script = bytes.fromhex(result['witness_script'])
+        self.rvn_script = Holder(HOLD_SCRIPT, sha256(script), result['asset_destination'], script=script,
+                                 address=result['address'])
         self.main_node = node
 
     def make_base_chain(self):
@@ -197,11 +286,12 @@ class RIP25ActivationOrderTest(RIP25TestBase):
         self.root_index += 1
         return name
 
-    def move_asset(self, script, name='ORDPILE', coin=None, amount=COIN):
-        """A classical asset coin moved to script, with a classical RVN input paying the fee."""
+    def move_asset(self, script, name='ORDPILE', coin=None, amount=COIN, pins=True):
+        """A classical asset coin moved to script, with a classical RVN input paying the fee
+        (and the pin, when script is at a PQ address)."""
         coin = coin or self.pile_coin()
         rvn = self.classical_coin(COIN)
-        tx = make_tx([coin, rvn], [(script, 0), (self.classical_spk, rvn['value'] - FEE)])
+        tx = make_tx([coin, rvn], [(script, 0), (self.classical_spk, rvn['value'] - FEE)], pins=pins)
         self.sign(tx, [0, 1])
         return tx
 
@@ -214,8 +304,8 @@ class RIP25ActivationOrderTest(RIP25TestBase):
 
     def probe_native_outputs_and_spends(self, pq12, effective, p14):
         p2ah = p2ah_holder_for(preimage_bytes(1, ['ORDX!']))
-        cases = [('v2', self.key.native, pq12, 'premature-pq-witness'),
-                 ('v3', self.script.native, pq12, 'premature-pq-witness'),
+        cases = [('v2', self.rvn_key.native, pq12, 'premature-pq-witness'),
+                 ('v3', self.rvn_script.native, pq12, 'premature-pq-witness'),
                  ('v4', p2ah.native, effective and p14, 'premature-assetauth')]
         coins = {}
         for label, script, allowed, reason in cases:
@@ -332,7 +422,16 @@ class RIP25ActivationOrderTest(RIP25TestBase):
             assert_raises_rpc_error(-5, 'canonical PQ-only asset destination', node.issue, 'ORDPROBE', 1, self.classical)
         else:
             assert_raises_rpc_error(-4, 'PQ asset rules are not active', node.getnewpqassetaddress)
-        info = node.createassetauthaddress(1, ['ORDX!'])
+        if effective and p14:
+            # ORDX! doesn't exist, so it can't trace back to an anchored PQ owner
+            assert_raises_rpc_error(-8, 'does not trace back to a PQ-anchored owner',
+                                    node.createassetauthaddress, 1, ['ORDX!'])
+            assert_raises_rpc_error(-8, 'does not trace back to a PQ-anchored owner',
+                                    node.addassetauthaddress, 1, ['ORDX!'])
+            vault = p2ah_holder_for(preimage_bytes(1, ['ORDX!']))
+            info = {'address': node.decodescript((bytes([0x54, 0x20]) + vault.program).hex())['addresses'][0]}
+        else:
+            info = node.createassetauthaddress(1, ['ORDX!'])
         if not (effective and p14):
             self.log.info('  the wallet must not pay a P2AH before its rules protect it')
             assert_raises_rpc_error(-4, 'premature-assetauth', node.sendtoaddress, info['address'], 1)
@@ -362,8 +461,24 @@ class RIP25ActivationOrderTest(RIP25TestBase):
         address = holder.split('|')[1]
         program = bytes.fromhex(node.validateaddress(address)['scriptPubKey'])[2:]
         key = Holder(HOLD_KEY, program, holder, address=address)
+        self.log.info('  a classical owner moved to a PQ key without a pin is refused (bad-pq-pin-missing)')
+        unpinned = self.move_asset(key.asset(name + '!', COIN), coin=self.owners[name], pins=False)
+        self.reject_mempool(unpinned, 'bad-pq-pin-missing')
+        self.reject_block([unpinned], 'bad-pq-pin-missing', description='owner moved to a PQ key without a pin')
+        self.log.info('  with its pin it is accepted, and it is a signatory')
         tx = self.move_asset(key.asset(name + '!', COIN), coin=self.owners[name])
         self.accept_block([tx])
+        info = node.createassetauthaddress(1, [name + '!'])
+        assert info['address']
+        self.log.info('  a wallet move within the holder pins it again')
+        node.sendtoaddress(address, 3)
+        node.generate(1)
+        moved = node.transferfromaddress(name + '!', holder, 1, holder)[0]
+        # The pin the wallet adds, and the RVN change it returns to the funding program
+        assert len([out for out in node.getrawtransaction(moved, True)['vout']
+                    if address in out['scriptPubKey'].get('addresses', [])
+                    and 'asset' not in out['scriptPubKey']]) >= 1
+        node.generate(1)
         vault = node.addassetauthaddress(1, [name + '!'])['address']
         node.sendmany('', {vault: 3, address: 3})
         node.generate(1)

@@ -42,7 +42,9 @@
 #include <cstdio>
 #include <set>
 
+#include <boost/algorithm/string/classification.hpp>
 #include <boost/algorithm/string/replace.hpp>
+#include <boost/algorithm/string/split.hpp>
 #include <boost/thread.hpp>
 #include <random>
 #include <tinyformat.h>
@@ -2372,20 +2374,21 @@ bool CWallet::IsChange(const CWalletTx& wtx, unsigned int outputIndex,
     if (outputIndex >= wtx.tx->vout.size())
         return false;
 
+    // Pins and returned signer RVN: one index or a comma-separated list.
     const auto marker = wtx.mapValue.find(PQ_ASSET_ANCHOR_CHANGE_VOUT_KEY);
     if (marker != wtx.mapValue.end()) {
-        int markedIndex = -1;
-        if (ParseInt32(marker->second, &markedIndex) && markedIndex >= 0 &&
-            static_cast<size_t>(markedIndex) < wtx.tx->vout.size() &&
-            static_cast<unsigned int>(markedIndex) == outputIndex) {
+        std::vector<std::string> indexes;
+        boost::split(indexes, marker->second, boost::is_any_of(","));
+        for (const std::string& strIndex : indexes) {
+            int markedIndex = -1;
+            if (!ParseInt32(strIndex, &markedIndex) || markedIndex < 0 ||
+                static_cast<unsigned int>(markedIndex) != outputIndex)
+                continue;
             const CTxOut& markedOutput = wtx.tx->vout[outputIndex];
-            int version = -1;
-            std::vector<unsigned char> program;
-            if (markedOutput.nValue > 0 &&
-                markedOutput.scriptPubKey.IsWitnessProgram(version, program) &&
-                version == 2 && program.size() == 32 &&
+            if (markedOutput.nValue > 0 && IsPQWitnessV2Program(markedOutput.scriptPubKey) &&
                 (IsMine(markedOutput, originBlock) & ISMINE_SPENDABLE))
                 return true;
+            break;
         }
     }
 
@@ -3325,7 +3328,11 @@ CAmount CWallet::GetAvailableBalance(const CCoinControl* coinControl) const
     std::vector<COutput> vCoins;
     AvailableCoins(vCoins, true, coinControl);
     for (const COutput& out : vCoins) {
-        if (out.fSpendable) {
+        // A pin can only be spent beside its batch's assets, so ordinary coin
+        // selection won't use it.
+        if (out.fSpendable &&
+            !IsBoundPQAnchor(out.tx->tx->vout[out.i].scriptPubKey, COutPoint(out.tx->GetHash(), out.i)) &&
+            !(out.nDepth == 0 && IsPendingPQPin(*out.tx->tx, out.i))) {
             balance += out.tx->tx->vout[out.i].nValue;
         }
     }
@@ -3911,17 +3918,93 @@ bool CWallet::SelectCoinsMinConf(const CAmount& nTargetValue, const int nConfMin
     return true;
 }
 
-static bool IsBoundPQAnchor(const CScript& script)
+/** Whether this exact output is a confirmed pin that still holds batch assets. */
+bool IsBoundPQAnchor(const CScript& script, const COutPoint& outpoint)
 {
-    int version = 0;
-    std::vector<unsigned char> program;
-    if (!panchorbindcache || !script.IsWitnessProgram(version, program))
+    return panchorbindcache && IsLivePQPin(*panchorbindcache, outpoint, script);
+}
+
+/** Whether output n of an unconfirmed transaction will be a pin: the first
+ *  native output to a post-quantum program that the transaction also pays an
+ *  asset to. Plain sends leave it alone until it confirms and the bind state
+ *  can say for sure. */
+bool IsPendingPQPin(const CTransaction& tx, unsigned int n)
+{
+    return n < tx.vout.size() && GetPQPinOutputIndexes(tx.vout).count(n);
+}
+
+CAmount GetPQPinAmount()
+{
+    CAmount nPin = DEFAULT_PQ_PIN_AMOUNT;
+    if (gArgs.IsArgSet("-pqpinamount") && !ParseMoney(gArgs.GetArg("-pqpinamount", ""), nPin))
+        nPin = DEFAULT_PQ_PIN_AMOUNT;
+    return std::max<CAmount>(nPin, 1);
+}
+
+bool ArePQPinsEnforced()
+{
+    AssertLockHeld(cs_main);
+    if (!panchorbindcache || !chainActive.Tip() || !AreAssetAuthDeployed())
         return false;
-    if ((version != 2 && version != 3) || program.size() != 32)
+    const int activation = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
+    return activation >= 0 && chainActive.Height() + 1 >= activation;
+}
+
+bool CWallet::GetPQPinRemainingBatch(const CWalletTx& wtx, unsigned int n, std::vector<COutPoint>& batch) const
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs_wallet);
+    batch.clear();
+    if (n >= wtx.tx->vout.size())
         return false;
-    CAnchorBindState state;
-    return panchorbindcache->Get(CAnchorBindKey(static_cast<unsigned char>(version), uint256(program)), state)
-        && state.IsBound();
+    const CScript& script = wtx.tx->vout[n].scriptPubKey;
+    unsigned char version = 0;
+    uint256 program;
+    if (!GetPQNativeProgram(script, version, program))
+        return false;
+    const uint256 hash = wtx.GetHash();
+    std::vector<COutPoint> all;
+    const int depth = wtx.GetDepthInMainChain();
+    if (depth > 0) {
+        if (!panchorbindcache || !GetPQPinBatch(*panchorbindcache, COutPoint(hash, n), script, all))
+            return false;
+    } else if (depth == 0) {
+        if (!IsPendingPQPin(*wtx.tx, n))
+            return false;
+        for (unsigned int i = 0; i < wtx.tx->vout.size(); ++i) {
+            unsigned char holderVersion = 0;
+            uint256 holderProgram;
+            if (GetPQAssetHolderProgram(wtx.tx->vout[i].scriptPubKey, holderVersion, holderProgram) &&
+                holderVersion == version && holderProgram == program)
+                all.emplace_back(hash, i);
+        }
+    } else {
+        return false;
+    }
+    // Batch outputs already spent (in a block or the mempool) have left the batch.
+    for (const COutPoint& asset : all) {
+        if (!IsSpent(asset.hash, asset.n))
+            batch.push_back(asset);
+    }
+    return true;
+}
+
+/** RVN paid to a post-quantum address the same transaction pays an asset to: a
+ *  pin, exempt from the dust rule like the mempool exempts it. */
+static bool IsPQPinRecipient(const std::vector<CRecipient>& vecSend, const CScript& script)
+{
+    unsigned char version = 0;
+    uint256 program;
+    if (!GetPQNativeProgram(script, version, program))
+        return false;
+    for (const CRecipient& other : vecSend) {
+        unsigned char assetVersion = 0;
+        uint256 assetProgram;
+        if (GetPQAssetHolderProgram(other.scriptPubKey, assetVersion, assetProgram) &&
+            assetVersion == version && assetProgram == program)
+            return true;
+    }
+    return false;
 }
 
 bool CWallet::SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAmount& nTargetValue, std::set<CInputCoin>& setCoinsRet, CAmount& nValueRet, const CCoinControl* coinControl) const
@@ -3972,12 +4055,13 @@ bool CWallet::SelectCoins(const std::vector<COutput>& vAvailableCoins, const CAm
             ++it;
     }
 
-    // A bound anchor stays available for an explicit protected spend. Ordinary
-    // selection must leave it alone: consensus rejects spending it by itself.
+    // A pin stays available for an explicit protected spend. Ordinary selection
+    // must leave it alone: consensus rejects spending it without its batch.
     {
         LOCK(cs_main);
         for (std::vector<COutput>::iterator it = vCoins.begin(); it != vCoins.end();) {
-            if (IsBoundPQAnchor(it->tx->tx->vout[it->i].scriptPubKey))
+            if (IsBoundPQAnchor(it->tx->tx->vout[it->i].scriptPubKey, COutPoint(it->tx->GetHash(), it->i)) ||
+                (it->nDepth == 0 && IsPendingPQPin(*it->tx->tx, it->i)))
                 it = vCoins.erase(it);
             else
                 ++it;
@@ -4292,17 +4376,15 @@ bool CWallet::FundTransaction(CMutableTransaction& tx, CAmount& nFeeRet, int& nC
     }
 
     if (nChangePosInOut != -1) {
-        tx.vout.insert(tx.vout.begin() + nChangePosInOut, wtx.tx->vout[nChangePosInOut]);
         // We don't have the normal Create/Commit cycle, and don't want to risk
         // reusing change, so just remove the key from the keypool here.
         reservekey.KeepKey();
     }
 
-    // Copy output sizes from new transaction; they may have had the fee
-    // subtracted from them.
-    for (unsigned int idx = 0; idx < tx.vout.size(); idx++) {
-        tx.vout[idx].nValue = wtx.tx->vout[idx].nValue;
-    }
+    // Take the outputs from the new transaction: the requested ones keep their
+    // order (their sizes may have had the fee subtracted), followed by any
+    // post-quantum pins, with the change output where CreateTransaction put it.
+    tx.vout = wtx.tx->vout;
 
     // Add new txins while keeping original txin scriptSig/order.
     for (const CTxIn& txin : wtx.tx->vin) {
@@ -4367,6 +4449,144 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                 sign);
 }
 
+bool CWallet::ChoosePQSigner(const std::vector<COutput>& vCoins, unsigned char nVersion, const uint256& program,
+                             const std::set<COutPoint>& assetInputs, const std::set<COutPoint>& excluded,
+                             const CCoinControl* coinControl, const COutput*& signer, bool& fReturn,
+                             std::vector<COutPoint>& vBatchToMove) const
+{
+    AssertLockHeld(cs_main);
+    AssertLockHeld(cs_wallet);
+    signer = nullptr;
+    fReturn = false;
+    vBatchToMove.clear();
+
+    struct PinCandidate {
+        const COutput* output;
+        std::vector<COutPoint> batch;
+    };
+    const COutput* ordinary = nullptr;
+    const COutput* dustOrdinary = nullptr;
+    std::vector<PinCandidate> vPins;
+    for (const COutput& output : vCoins) {
+        if (!output.fSpendable)
+            continue;
+        const COutPoint outpoint(output.tx->GetHash(), output.i);
+        const CTxOut& txout = output.tx->tx->vout[output.i];
+        unsigned char version = 0;
+        uint256 native;
+        if (excluded.count(outpoint) || IsLockedCoin(outpoint.hash, outpoint.n) ||
+            (coinControl && coinControl->HasSelected() && !coinControl->fAllowOtherInputs &&
+             !coinControl->IsSelected(outpoint)) ||
+            !GetPQNativeProgram(txout.scriptPubKey, version, native) || version != nVersion || native != program)
+            continue;
+        PinCandidate pin{&output, {}};
+        if (GetPQPinRemainingBatch(*output.tx, output.i, pin.batch)) {
+            vPins.push_back(pin);
+        } else if (IsBoundPQAnchor(txout.scriptPubKey, outpoint)) {
+            continue;
+        } else if (IsDust(txout, ::dustRelayFee)) {
+            if (!dustOrdinary)
+                dustOrdinary = &output;
+        } else if (!ordinary) {
+            ordinary = &output;
+        }
+    }
+
+    // 1. Ordinary RVN, returned in full so the address keeps a signer. RVN too
+    //    small to return on its own is spent instead.
+    if (ordinary) {
+        signer = ordinary;
+        fReturn = true;
+        return true;
+    }
+    if (dustOrdinary) {
+        signer = dustOrdinary;
+        return true;
+    }
+    // 2. A pin whose remaining batch is already among the inputs: it is freed.
+    for (const PinCandidate& pin : vPins) {
+        if (std::all_of(pin.batch.begin(), pin.batch.end(),
+                        [&](const COutPoint& asset) { return assetInputs.count(asset) > 0; })) {
+            signer = pin.output;
+            return true;
+        }
+    }
+    // 3. The pin with the smallest batch the wallet can move whole.
+    const PinCandidate* best = nullptr;
+    for (const PinCandidate& pin : vPins) {
+        const bool fMovable = std::all_of(pin.batch.begin(), pin.batch.end(), [&](const COutPoint& asset) {
+            const auto it = mapWallet.find(asset.hash);
+            if (it == mapWallet.end() || asset.n >= it->second.tx->vout.size() || IsLockedCoin(asset.hash, asset.n))
+                return false;
+            const CBlockIndex* originBlock = nullptr;
+            it->second.GetDepthInMainChain(originBlock);
+            return (IsMine(it->second.tx->vout[asset.n], originBlock) & ISMINE_SPENDABLE) != 0;
+        });
+        if (fMovable && (!best || pin.batch.size() < best->batch.size()))
+            best = &pin;
+    }
+    if (!best)
+        return false;
+    signer = best->output;
+    for (const COutPoint& asset : best->batch) {
+        if (!assetInputs.count(asset))
+            vBatchToMove.push_back(asset);
+    }
+    return true;
+}
+
+typedef std::pair<unsigned char, uint256> PQProgramKey;
+
+/**
+ * The pins these outputs still need: one RVN output for every post-quantum
+ * program they pay an asset to (or that extraHolders names) without paying it
+ * RVN. Consensus makes the first RVN output to the program its pin, so the
+ * caller appends these before any other RVN it returns to the same program.
+ */
+static std::vector<CTxOut> MissingPQPins(const std::vector<CTxOut>& vout, const std::set<PQProgramKey>& extraHolders,
+                                         CAmount nPin)
+{
+    std::vector<PQProgramKey> holders;
+    std::set<PQProgramKey> seen;
+    std::set<PQProgramKey> paid;
+    for (const PQProgramKey& extra : extraHolders) {
+        if (seen.insert(extra).second)
+            holders.push_back(extra);
+    }
+    for (const CTxOut& out : vout) {
+        unsigned char version = 0;
+        uint256 program;
+        if (GetPQNativeProgram(out.scriptPubKey, version, program))
+            paid.insert(std::make_pair(version, program));
+        else if (GetPQAssetHolderProgram(out.scriptPubKey, version, program) &&
+                 seen.insert(std::make_pair(version, program)).second)
+            holders.push_back(std::make_pair(version, program));
+    }
+    std::vector<CTxOut> pins;
+    for (const PQProgramKey& holder : holders) {
+        if (paid.count(holder))
+            continue;
+        const CScript script = holder.first == 3
+            ? GetScriptForDestination(WitnessV3PQScriptDestination(holder.second))
+            : GetScriptForDestination(WitnessV2PQDestination(holder.second));
+        pins.emplace_back(nPin, script);
+    }
+    return pins;
+}
+
+CAmount AppendMissingPQPinOutputs(std::vector<CTxOut>& vout)
+{
+    LOCK(cs_main);
+    if (!ArePQPinsEnforced())
+        return 0;
+    CAmount nAdded = 0;
+    for (const CTxOut& pin : MissingPQPins(vout, std::set<PQProgramKey>(), GetPQPinAmount())) {
+        vout.push_back(pin);
+        nAdded += pin.nValue;
+    }
+    return nAdded;
+}
+
 bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWalletTx& wtxNew, CReserveKey& reservekey,
                                    CAmount& nFeeRet, int& nChangePosInOut, std::string& strFailReason,
                                    const CCoinControl& coin_control, bool fNewAsset,
@@ -4388,6 +4608,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
     if (fReissueAsset && (reissueAsset.IsNull() || !IsValidDestination(destination) ||
                           !IsSupportedAssetDestination(destination)))
         return error("%s : Tried reissuing an asset and the reissue data was null or the destination was invalid", __func__);
+
     /** RVN END */
 
     CAmount nValue = 0;
@@ -4482,6 +4703,8 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
     CAmount nFeeNeeded;
     unsigned int nBytes;
     bool returnReservedKeyForPQChange = false;
+    // Pins and returned signer RVN this wallet adds: change for display.
+    std::vector<size_t> vInternalPQOuts;
     {
         std::set<CInputCoin> setCoins;
 
@@ -4569,8 +4792,18 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
             bool pick_new_inputs = true;
             CAmount nValueIn = 0;
             std::map<std::string, CAmount> mapAssetsIn;
-            // (witness version, program) of each anchor the selected asset inputs need
+            // (witness version, program) of each post-quantum address the asset inputs need a signer from
             std::set<std::pair<int, uint256>> requiredAnchorPrograms;
+            const bool fPinsEnforced = pqAssetsActive && ArePQPinsEnforced();
+            const CAmount nPinAmount = GetPQPinAmount();
+            // Native inputs added to sign for post-quantum asset inputs.
+            std::set<CInputCoin> setPQSignerCoins;
+            // Ordinary signer RVN returned to its address in full.
+            std::vector<CTxOut> vSignerReturns;
+            // Asset names spent only because a pin's whole batch had to move.
+            std::set<std::string> setBatchOnlyAssets;
+            // RVN reserved in the selection target for pins.
+            CAmount nPinReserve = 0;
 
             const uint32_t nSequence = CTxIn::SEQUENCE_FINAL - 1;
 
@@ -4584,7 +4817,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                 wtxNew.fFromMe = true;
                 bool fFirst = true;
 
-                CAmount nValueToSelect = nValue;
+                CAmount nValueToSelect = nValue + nPinReserve;
 
                 if (nSubtractFeeFromAmount == 0)
                     nValueToSelect += nFeeRet;
@@ -4623,7 +4856,8 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                         }
                     }
 
-                    if (IsDust(txout, ::dustRelayFee) && !IsScriptTransferAsset(recipient.scriptPubKey)) /** RVN START */ /** RVN END */
+                    if (IsDust(txout, ::dustRelayFee) && !IsScriptTransferAsset(recipient.scriptPubKey) &&
+                        !(txout.nValue > 0 && IsPQPinRecipient(vecSend, recipient.scriptPubKey))) /** RVN START */ /** RVN END */
                     {
                         if (recipient.fSubtractFeeFromAmount && nFeeRet > 0)
                         {
@@ -4645,11 +4879,11 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                 if (pick_new_inputs) {
                     nValueIn = 0;
                     setCoins.clear();
-                    if (!SelectCoins(vAvailableCoins, nValueToSelect, setCoins, nValueIn, &coin_control))
-                    {
-                        strFailReason = _("Insufficient funds");
-                        return false;
-                    }
+                    setPQSignerCoins.clear();
+                    vSignerReturns.clear();
+                    setBatchOnlyAssets.clear();
+                    requiredAnchorPrograms.clear();
+                    CAmount nSignerIn = 0;
 
                     /** RVN START */
                     if (AreAssetsDeployed()) {
@@ -4661,7 +4895,6 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                         }
 
                         if (pqAssetsActive) {
-                            requiredAnchorPrograms.clear();
                             for (const CInputCoin& asset : setAssets) {
                                 const auto walletTx = mapWallet.find(asset.outpoint.hash);
                                 if (walletTx == mapWallet.end()) {
@@ -4686,74 +4919,116 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                 requiredAnchorPrograms.insert(std::make_pair(nHolderVersion == 3 ? 3 : 2, program));
                             }
 
+                            // Each post-quantum address the asset inputs come from signs
+                            // with one native input from that address:
+                            //  1. ordinary RVN there, returned to the address in full so it
+                            //     keeps a signer (dust-sized RVN is spent instead);
+                            //  2. a pin whose remaining batch is already among the inputs:
+                            //     it is freed and its RVN goes to change;
+                            //  3. a pin together with all its remaining batch assets; the
+                            //     assets not requested go back to the address.
                             for (const auto& required : requiredAnchorPrograms) {
-                                const int nAnchorVersion = required.first;
+                                const unsigned char nSignerVersion = static_cast<unsigned char>(required.first);
                                 const uint256& program = required.second;
-                                bool hasAnchor = false;
-                                for (const CInputCoin& coin : setCoins) {
-                                    int version = -1;
-                                    std::vector<unsigned char> witnessProgram;
-                                    if (coin.txout.scriptPubKey.IsWitnessProgram(version, witnessProgram) &&
-                                        version == nAnchorVersion && witnessProgram.size() == 32 &&
-                                        std::equal(witnessProgram.begin(), witnessProgram.end(), program.begin())) {
-                                        hasAnchor = true;
-                                        break;
+                                const auto atProgram = [&](const CScript& script) {
+                                    unsigned char version = 0;
+                                    uint256 native;
+                                    return GetPQNativeProgram(script, version, native) &&
+                                        version == nSignerVersion && native == program;
+                                };
+
+                                // Coin control may already name an input from the address.
+                                bool fCovered = false;
+                                if (coin_control.HasSelected()) {
+                                    std::vector<COutPoint> vSelected;
+                                    coin_control.ListSelected(vSelected);
+                                    for (const COutPoint& outpoint : vSelected) {
+                                        const auto it = mapWallet.find(outpoint.hash);
+                                        if (it != mapWallet.end() && outpoint.n < it->second.tx->vout.size() &&
+                                            atProgram(it->second.tx->vout[outpoint.n].scriptPubKey)) {
+                                            fCovered = true;
+                                            break;
+                                        }
                                     }
                                 }
-                                if (hasAnchor)
+                                if (fCovered)
                                     continue;
 
-                                for (const COutput& output : vAvailableCoins) {
-                                    if (!output.fSpendable)
-                                        continue;
-                                    const CInputCoin candidate(output.tx, output.i);
-                                    if (setCoins.count(candidate) ||
-                                        (coin_control.HasSelected() && !coin_control.fAllowOtherInputs &&
-                                         !coin_control.IsSelected(candidate.outpoint)))
-                                        continue;
-                                    int version = -1;
-                                    std::vector<unsigned char> witnessProgram;
-                                    if (!candidate.txout.scriptPubKey.IsWitnessProgram(version, witnessProgram) ||
-                                        version != nAnchorVersion || witnessProgram.size() != 32 ||
-                                        !std::equal(witnessProgram.begin(), witnessProgram.end(), program.begin()))
-                                        continue;
-                                    setCoins.insert(candidate);
-                                    nValueIn += candidate.txout.nValue;
-                                    hasAnchor = true;
-                                    break;
-                                }
-                                if (!hasAnchor) {
+                                const COutput* signer = nullptr;
+                                bool fReturnSigner = false;
+                                std::vector<COutPoint> vBatchToMove;
+                                std::set<COutPoint> assetInputs;
+                                std::set<COutPoint> excluded;
+                                for (const CInputCoin& asset : setAssets)
+                                    assetInputs.insert(asset.outpoint);
+                                for (const CInputCoin& coin : setPQSignerCoins)
+                                    excluded.insert(coin.outpoint);
+                                if (!ChoosePQSigner(vAvailableCoins, nSignerVersion, program, assetInputs, excluded,
+                                                    &coin_control, signer, fReturnSigner, vBatchToMove)) {
                                     strFailReason = _("Protected asset input requires a funded matching PQ anchor");
                                     return false;
+                                }
+                                const CInputCoin signerCoin(signer->tx, signer->i);
+                                setPQSignerCoins.insert(signerCoin);
+                                nSignerIn += signerCoin.txout.nValue;
+                                if (fReturnSigner)
+                                    vSignerReturns.push_back(signerCoin.txout);
+                                {
+                                    // The whole remaining batch leaves with its pin.
+                                    for (const COutPoint& asset : vBatchToMove) {
+                                        const CInputCoin assetCoin(&mapWallet.at(asset.hash), asset.n);
+                                        if (setAssets.count(assetCoin))
+                                            continue;
+                                        std::string strName;
+                                        CAmount nAmount = 0;
+                                        if (!GetAssetInfoFromScript(assetCoin.txout.scriptPubKey, strName, nAmount)) {
+                                            strFailReason = _("Cannot read an asset of the pin's batch");
+                                            return false;
+                                        }
+                                        setAssets.insert(assetCoin);
+                                        mapAssetsIn[strName] += nAmount;
+                                        if (!mapAssetValue.count(strName))
+                                            setBatchOnlyAssets.insert(strName);
+                                    }
                                 }
                             }
                         }
                     }
                     /** RVN END */
+
+                    // Signer inputs are not used to fund the payment.
+                    std::vector<COutput> vSelectable;
+                    vSelectable.reserve(vAvailableCoins.size());
+                    for (const COutput& output : vAvailableCoins) {
+                        if (!setPQSignerCoins.count(CInputCoin(output.tx, output.i)))
+                            vSelectable.push_back(output);
+                    }
+                    if (!SelectCoins(vSelectable, nValueToSelect, setCoins, nValueIn, &coin_control))
+                    {
+                        strFailReason = _("Insufficient funds");
+                        return false;
+                    }
+                    setCoins.insert(setPQSignerCoins.begin(), setPQSignerCoins.end());
+                    nValueIn += nSignerIn;
                 }
 
-                if (pqAssetsActive && requiredAnchorPrograms.size() == 1 &&
-                    boost::get<CNoDestination>(&coin_control.destChange)) {
-                    // Refresh the anchor at the same witness version: a v3 program paid
-                    // as v2 would be unspendable.
-                    const std::pair<int, uint256>& anchor = *requiredAnchorPrograms.begin();
-                    scriptChange = anchor.first == 3
-                        ? GetScriptForDestination(WitnessV3PQScriptDestination(anchor.second))
-                        : GetScriptForDestination(WitnessV2PQDestination(anchor.second));
-                }
                 change_prototype_txout.scriptPubKey = scriptChange;
                 change_prototype_size = GetSerializeSize(change_prototype_txout, SER_DISK, 0);
 
-                const CAmount nChange = nValueIn - nValueToSelect;
+                CAmount nChange = nValueIn - nValueToSelect + nPinReserve;
+                for (const CTxOut& signerReturn : vSignerReturns)
+                    nChange -= signerReturn.nValue;
 
                 /** RVN START */
                 if (AreAssetsDeployed()) {
                     // Add the change for the assets
+                    // Every asset input name, including batch assets that only move
+                    // because their pin signs: whatever is not paid out returns.
                     std::map<std::string, CAmount> mapAssetChange;
-                    for (auto asset : mapAssetValue) {
-                        if (mapAssetsIn.count(asset.first))
-                            mapAssetChange.insert(
-                                    std::make_pair(asset.first, (mapAssetsIn.at(asset.first) - asset.second)));
+                    for (const auto& assetIn : mapAssetsIn) {
+                        const auto requested = mapAssetValue.find(assetIn.first);
+                        mapAssetChange.insert(std::make_pair(assetIn.first,
+                            assetIn.second - (requested == mapAssetValue.end() ? 0 : requested->second)));
                     }
 
                     for (auto assetChange : mapAssetChange) {
@@ -4763,7 +5038,9 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                                 uint256 changeProgram;
                                 int nChangeVersion = 2;
                                 bool foundChange = false;
-                                if (!boost::get<CNoDestination>(&coin_control.assetDestChange)) {
+                                // Batch assets nobody asked to move go back where they were.
+                                if (!boost::get<CNoDestination>(&coin_control.assetDestChange) &&
+                                    !setBatchOnlyAssets.count(assetChange.first)) {
                                     if (!IsSupportedAssetDestination(coin_control.assetDestChange) ||
                                         !coin_control.pqAssetChangeProgram) {
                                         strFailReason = _("Active PQ asset change requires a canonical PQ-only destination");
@@ -4916,6 +5193,55 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                 }
                 /** RVN END */
 
+                // Post-quantum pins (RIP-25): every post-quantum address this
+                // transaction pays an asset to needs RVN from it, and the first
+                // such output is the pin. Pins come out of change; returned
+                // signer RVN goes after them so it stays ordinary.
+                vInternalPQOuts.clear();
+                std::set<PQProgramKey> setPinnedPrograms;
+                std::vector<CTxOut> vPins;
+                if (fPinsEnforced) {
+                    std::set<PQProgramKey> extraHolders;
+                    if ((fNewAsset || fReissueAsset) && coin_control.pqAssetDestinationProgram &&
+                        (coin_control.pqAssetDestinationVersion == 2 || coin_control.pqAssetDestinationVersion == 3))
+                        extraHolders.insert(std::make_pair(static_cast<unsigned char>(coin_control.pqAssetDestinationVersion),
+                                                           *coin_control.pqAssetDestinationProgram));
+                    vPins = MissingPQPins(txNew.vout, extraHolders, nPinAmount);
+                    CAmount nPinsNeeded = 0;
+                    for (const CTxOut& pin : vPins)
+                        nPinsNeeded += pin.nValue;
+                    if (nPinsNeeded > nPinReserve) {
+                        // Select again with the pins' RVN in the target.
+                        nPinReserve = nPinsNeeded;
+                        pick_new_inputs = true;
+                        continue;
+                    }
+                    nChange -= nPinsNeeded;
+                    for (const CTxOut& out : txNew.vout) {
+                        unsigned char version = 0;
+                        uint256 program;
+                        if (GetPQAssetHolderProgram(out.scriptPubKey, version, program))
+                            setPinnedPrograms.insert(std::make_pair(version, program));
+                    }
+                    setPinnedPrograms.insert(extraHolders.begin(), extraHolders.end());
+                }
+                {
+                    // Pins, then returned signers, go in front of any issue, owner or
+                    // reissue output a caller (fundrawtransaction) placed: those
+                    // must stay last.
+                    std::vector<CTxOut> vInternal = vPins;
+                    vInternal.insert(vInternal.end(), vSignerReturns.begin(), vSignerReturns.end());
+                    const auto insertAt = std::find_if(txNew.vout.begin(), txNew.vout.end(), [](const CTxOut& out) {
+                        int nType = 0;
+                        bool fIsOwner = false;
+                        return out.scriptPubKey.IsAssetScript(nType, fIsOwner) && nType != TX_TRANSFER_ASSET;
+                    });
+                    const size_t nInsert = insertAt - txNew.vout.begin();
+                    txNew.vout.insert(insertAt, vInternal.begin(), vInternal.end());
+                    for (size_t i = 0; i < vInternal.size(); ++i)
+                        vInternalPQOuts.push_back(nInsert + i);
+                }
+
                 if (nChange > 0)
                 {
                     // Fill a vout to ourself
@@ -4940,9 +5266,26 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                             strFailReason = _("Change index out of range");
                             return false;
                         }
+                        // Change to a post-quantum address that receives an asset
+                        // here must not come before that address's pin.
+                        {
+                            unsigned char version = 0;
+                            uint256 program;
+                            if (GetPQNativeProgram(scriptChange, version, program) &&
+                                setPinnedPrograms.count(std::make_pair(version, program)))
+                                nChangePosInOut = std::find_if(txNew.vout.begin(), txNew.vout.end(), [](const CTxOut& out) {
+                                    int nType = 0;
+                                    bool fIsOwner = false;
+                                    return out.scriptPubKey.IsAssetScript(nType, fIsOwner) && nType != TX_TRANSFER_ASSET;
+                                }) - txNew.vout.begin();
+                        }
 
                         std::vector<CTxOut>::iterator position = txNew.vout.begin()+nChangePosInOut;
                         txNew.vout.insert(position, newTxOut);
+                        for (size_t& nPos : vInternalPQOuts) {
+                            if (static_cast<size_t>(nChangePosInOut) <= nPos)
+                                ++nPos;
+                        }
                     }
                 } else {
                     nChangePosInOut = -1;
@@ -5099,8 +5442,7 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
                 nFeeRet = nFeeNeeded;
                 continue;
             }
-            returnReservedKeyForPQChange = pqAssetsActive && requiredAnchorPrograms.size() == 1 &&
-                boost::get<CNoDestination>(&coin_control.destChange);
+            returnReservedKeyForPQChange = false;
         }
 
         if (nChangePosInOut == -1 || returnReservedKeyForPQChange)
@@ -5147,20 +5489,20 @@ bool CWallet::CreateTransactionAll(const std::vector<CRecipient>& vecSend, CWall
             }
         }
 
-        // Record the exact native PQ anchor change output. Its address is a
-        // published receive address, so address-book heuristics cannot identify
-        // this change safely after a wallet reload.
+        // Record the pins and returned signer RVN this wallet added. Their
+        // address is a published receive address, so address-book heuristics
+        // cannot identify this change safely after a wallet reload.
         wtxNew.mapValue.erase(PQ_ASSET_ANCHOR_CHANGE_VOUT_KEY);
-        if (returnReservedKeyForPQChange && nChangePosInOut >= 0 &&
-            static_cast<size_t>(nChangePosInOut) < txNew.vout.size()) {
-            int version = -1;
-            std::vector<unsigned char> program;
-            const CTxOut& output = txNew.vout[nChangePosInOut];
-            if (output.nValue > 0 &&
-                output.scriptPubKey.IsWitnessProgram(version, program) &&
-                version == 2 && program.size() == 32)
-                wtxNew.mapValue[PQ_ASSET_ANCHOR_CHANGE_VOUT_KEY] =
-                    std::to_string(nChangePosInOut);
+        {
+            std::string strInternal;
+            for (size_t nPos : vInternalPQOuts) {
+                if (nPos >= txNew.vout.size() || txNew.vout[nPos].nValue <= 0 ||
+                    !IsPQWitnessV2Program(txNew.vout[nPos].scriptPubKey))
+                    continue;
+                strInternal += (strInternal.empty() ? "" : ",") + std::to_string(nPos);
+            }
+            if (!strInternal.empty())
+                wtxNew.mapValue[PQ_ASSET_ANCHOR_CHANGE_VOUT_KEY] = strInternal;
         }
 
         // Embed the constructed transaction data in wtxNew.
@@ -6338,7 +6680,14 @@ bool CWallet::AppendAuthChainCarrier(std::vector<CTxOut>& vout, std::string& str
         txout.nValue = 0;
         return true;
     }
-    vout.emplace_back(0, AuthChainCarrierScript(needed));
+    // Issue, owner and reissue outputs must stay last (IsNewAsset reads them
+    // from the end), so the carrier goes in front of the first of them.
+    std::vector<CTxOut>::iterator pos = std::find_if(vout.begin(), vout.end(), [](const CTxOut& out) {
+        int nType = 0;
+        bool fIsOwner = false;
+        return out.scriptPubKey.IsAssetScript(nType, fIsOwner) && nType != TX_TRANSFER_ASSET;
+    });
+    vout.insert(pos, CTxOut(0, AuthChainCarrierScript(needed)));
     return true;
 }
 

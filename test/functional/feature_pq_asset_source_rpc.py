@@ -13,6 +13,7 @@ from test_framework.util import assert_equal, assert_raises_rpc_error
 
 
 ASSET_OPCODE = 0xc0
+SAT = Decimal('0.00000001')
 
 
 class PQAssetSourceRPCTest(RavenTestFramework):
@@ -38,6 +39,11 @@ class PQAssetSourceRPCTest(RavenTestFramework):
         return [output.scriptPubKey[-32:] for output in transaction.vout
                 if len(output.scriptPubKey) > 57 and
                 output.scriptPubKey[25] == ASSET_OPCODE]
+
+    @staticmethod
+    def rvn_paid_to(node, txid, address):
+        return [vout['value'] for vout in node.getrawtransaction(txid, 1)['vout']
+                if vout['scriptPubKey'].get('addresses') == [address]]
 
     def run_test(self):
         node = self.nodes[0]
@@ -99,22 +105,43 @@ class PQAssetSourceRPCTest(RavenTestFramework):
             -25, 'Active PQ asset change requires a protected source or explicit PQ change destination',
             node.transferfromaddress, 'PQSOURCEPARTIAL', legacy_address, 1,
             destination)
+        # Every asset output to a PQ address needs RVN to that address in the
+        # same transaction (the pin). The explicit PQ change holder and the
+        # destination each get a 1 sat pin linked to the assets paid to them.
         partial_txid = node.transferfromaddress(
             'PQSOURCEPARTIAL', legacy_address, 1, destination,
             '', 0, '', source)[0]
         assert_equal(sorted(self.asset_output_programs(node, partial_txid)),
                      sorted([source_program, destination_program]))
+        assert_equal(self.rvn_paid_to(node, partial_txid, source_pq), [SAT])
+        assert_equal(self.rvn_paid_to(node, partial_txid, destination_pq), [SAT])
         node.generate(1)
         assert_equal(node.listmyassets('PQSOURCEPARTIAL', True)
                      ['PQSOURCEPARTIAL']['balance'], 3)
-        assert_raises_rpc_error(
-            -25, 'funded matching PQ anchor',
-            node.transferfromaddress, 'PQSOURCEPARTIAL', source, 1,
-            destination, '', 0, '', source)
+        # The change holder has no RVN but its pin. The pin can sign only
+        # together with its whole batch, so the wallet spends both and
+        # returns the unsent asset to the holder under a new pin.
+        pin_txid = node.transferfromaddress(
+            'PQSOURCEPARTIAL', source, 1, destination, '', 0, '', source)[0]
+        assert {(vin['txid'], vin['vout']) for vin in
+                node.getrawtransaction(pin_txid, 1)['vin']} >= \
+            {(partial_txid, n) for n, vout in
+             enumerate(node.getrawtransaction(partial_txid, 1)['vout'])
+             if vout['scriptPubKey'].get('addresses') == [source_pq]}
+        assert_equal(sorted(self.asset_output_programs(node, pin_txid)),
+                     sorted([source_program, destination_program]))
+        assert_equal(self.rvn_paid_to(node, pin_txid, source_pq), [SAT])
+        node.generate(1)
+        # Ordinary RVN at the source signs instead of the pin and returns to
+        # the source in full after the source's new pin.
         node.sendtoaddress(source_pq, Decimal('1'))
         node.generate(1)
-        node.transferfromaddress('PQSOURCEPARTIAL', source, 1,
-                                 destination, '', 0, '', source)
+        node.issue('PQSOURCEPARTIAL2', 3, source)
+        node.generate(1)
+        signed_txid = node.transferfromaddress(
+            'PQSOURCEPARTIAL2', source, 1, destination, '', 0, '', source)[0]
+        assert_equal(self.rvn_paid_to(node, signed_txid, source_pq),
+                     [SAT, Decimal('1')])
         node.generate(1)
 
         node.issue('PQSOURCEACTIVE', 5, source)

@@ -7,7 +7,9 @@
 
 Covers shared and fully owned m-of-n scripts, timelocks, and assets held at a
 script: issue, transfer, change, reissue with a script-held owner token, and
-multi-party spends through raw transactions.
+multi-party spends through raw transactions. Every asset paid to a script
+carries a pin (RVN to the same script, src/consensus/pqanchorbind.h): the
+wallet adds it, hand-built transactions must add it themselves.
 """
 
 from decimal import Decimal
@@ -25,6 +27,7 @@ ACTIVATION_ARGS = ['-assetindex', '-fallbackfee=0.0001',
 # OP_1 OP_3 <20-byte holder id> ...: an asset held at a PQ script
 HELD_AT_SCRIPT = '5153'
 FEE = Decimal('0.5')
+SAT = Decimal('0.00000001')
 
 
 def push(data):
@@ -75,6 +78,13 @@ class PQScriptTest(RavenTestFramework):
             if address in out['scriptPubKey'].get('addresses', []):
                 return out['n'], out['value']
         raise AssertionError('no output to %s in %s' % (address, txid))
+
+    def rvn_to(self, txid, address):
+        """Values of the RVN outputs paying an address, in output order."""
+        tx = self.nodes[0].getrawtransaction(txid, True)
+        return [out['value'] for out in tx['vout']
+                if 'asset' not in out['scriptPubKey']
+                and out['scriptPubKey'].get('addresses') == [address]]
 
     def fund(self, address, amount):
         txid = self.nodes[0].sendtoaddress(address, amount)
@@ -263,7 +273,10 @@ class PQScriptTest(RavenTestFramework):
             assert script.startswith(HELD_AT_SCRIPT), script
         assert_equal(self.balance(node, 'V3ASSET'), 1000)
 
-        self.log.info('transfer: change returns to the script and refreshes the anchor')
+        # The issue pays the script a 1 sat pin linked to both outputs
+        assert_equal(self.rvn_to(txid, address), [SAT])
+
+        self.log.info('transfer: change returns to the script under a new pin')
         recipient = peer.getnewpqassetaddress()
         txid = node.transfer('V3ASSET', 100, recipient)[0]
         self.sync_all()
@@ -275,8 +288,14 @@ class PQScriptTest(RavenTestFramework):
             scripts.setdefault(script[:4], []).append(name)
         assert_equal(scripts[HELD_AT_SCRIPT], ['V3ASSET'])
         assert_equal(scripts['5151'], ['V3ASSET'])
-        # A v3 program paid as v2 could never be spent, so the wallet must pay it as v3
-        assert_equal(len(node.listunspent(1, 9999999, [address])), 1)
+        # The ordinary 20 RVN signed and returns in full after the new pin;
+        # the recipient is pinned too. A v3 program paid as v2 could never be
+        # spent, so the wallet must pay it as v3: the issue pin, the new pin
+        # and the returned signer all sit at the v3 address.
+        assert_equal(self.rvn_to(txid, address), [SAT, Decimal('20')])
+        assert_equal(self.rvn_to(txid, recipient.split('|')[1]), [SAT])
+        assert_equal(sorted(u['amount'] for u in node.listunspent(1, 9999999, [address])),
+                     [SAT, SAT, Decimal('20')])
 
         self.log.info('transfer: explicit change to another script')
         other = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
@@ -286,17 +305,14 @@ class PQScriptTest(RavenTestFramework):
         self.mine()
         assert_equal(self.balance(node, 'V3ASSET'), 850)
         assert_equal(self.balance(peer, 'V3ASSET'), 150)
-        # The change now sits at two scripts: fund both anchors in one transaction
-        node.sendmany('', {address: 2, other['address']: 2})
-        self.mine()
+        # The explicit change script got its own pin
+        assert_equal(self.rvn_to(txid, other['address']), [SAT])
         node.transfer('V3ASSET', 1, recipient)
         self.sync_all()
         self.mine()
         assert_equal(self.balance(node, 'V3ASSET'), 849)
 
         self.log.info('reissue: a script-held owner token authorizes and stays at the script')
-        node.sendmany('', {address: 2, other['address']: 2})
-        self.mine()
         txid = node.reissue('V3ASSET', 25, holder)[0]
         self.mine()
         assert_equal(self.balance(node, 'V3ASSET'), 874)
@@ -305,19 +321,42 @@ class PQScriptTest(RavenTestFramework):
             if name == 'V3ASSET!':
                 assert script.startswith(HELD_AT_SCRIPT), script
 
-        self.log.info('Without a funded anchor the move fails, and funding it fixes that')
-        unfunded = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
-        node.issue('NOANCHOR', 10, unfunded['asset_destination'])
+        self.log.info('Issuing to a PQ script with no RVN adds a 1 sat pin')
+        anchored = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
+        node.issue('AUTOANCHOR', 10, anchored['asset_destination'])
         self.mine()
-        assert_equal(len(node.listunspent(1, 9999999, [unfunded['address']])), 0)
-        assert_raises_rpc_error(-25, 'funded matching PQ anchor',
-                                node.transfer, 'NOANCHOR', 1, recipient)
-        assert_equal(self.balance(node, 'NOANCHOR'), 10)
-        self.fund(unfunded['address'], 2)
-        node.transfer('NOANCHOR', 1, recipient)
+        unspent = node.listunspent(1, 9999999, [anchored['address']])
+        assert_equal([u['amount'] for u in unspent], [SAT])
+        pin = unspent[0]
+        txid = node.transfer('AUTOANCHOR', 1, recipient)[0]
         self.sync_all()
         self.mine()
-        assert_equal(self.balance(node, 'NOANCHOR'), 9)
+        assert_equal(self.balance(node, 'AUTOANCHOR'), 9)
+        # Only the pin could sign, so its whole batch moved with it and the
+        # unsent assets came back to the script under a new pin
+        spent = {(vin['txid'], vin['vout']) for vin in node.getrawtransaction(txid, True)['vin']}
+        assert (pin['txid'], pin['vout']) in spent
+        assert_equal(sorted(name for name, script in self.asset_outputs(txid)
+                            if script.startswith(HELD_AT_SCRIPT)), ['AUTOANCHOR', 'AUTOANCHOR!'])
+        unspent = node.listunspent(1, 9999999, [anchored['address']])
+        assert_equal([u['amount'] for u in unspent], [SAT])
+
+        self.log.info('-pqpinamount sets the pin the wallet pays a script')
+        self.restart_node(0, ACTIVATION_ARGS + ['-pqpinamount=0.00000007'])
+        for other in (1, 2):
+            connect_nodes_bi(self.nodes, 0, other)
+        node = self.nodes[0]
+        pinned = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
+        txid = node.issue('PINAMOUNT', 10, pinned['asset_destination'])[0]
+        self.mine()
+        assert_equal(self.rvn_to(txid, pinned['address']), [7 * SAT])
+        node.transfer('PINAMOUNT', 1, recipient)
+        self.sync_all()
+        self.mine()
+        assert_equal(self.balance(node, 'PINAMOUNT'), 9)
+        self.restart_node(0, ACTIVATION_ARGS)
+        for other in (1, 2):
+            connect_nodes_bi(self.nodes, 0, other)
 
     def test_assets_at_shared_script(self):
         self.log.info('Assets in 2-of-3 custody: visible to all signers, moved by raw transaction')
@@ -354,14 +393,29 @@ class PQScriptTest(RavenTestFramework):
 
         recipient = self.nodes[2].getnewpqassetaddress()
         change = self.nodes[0].getnewpqaddress()
-        raw = node.createrawtransaction(
+        recipient_pq = recipient.split('|')[1]
+        # createrawtransaction adds no pin: a hand-built move must pay the
+        # recipient RVN itself, or consensus refuses it
+        no_pin = node.createrawtransaction(
             [anchor, {'txid': txid, 'vout': asset_vout}],
             {recipient: {'transfer': {'SHAREDASSET': 40}}, change: anchor_value - FEE})
+        no_pin = self.nodes[2].signrawtransaction(self.nodes[0].signrawtransaction(no_pin)['hex'])
+        assert_equal(no_pin['complete'], True)
+        assert_raises_rpc_error(-26, 'bad-pq-pin-missing', node.sendrawtransaction, no_pin['hex'])
 
-        # Without the anchor input consensus refuses the move
+        raw = node.createrawtransaction(
+            [anchor, {'txid': txid, 'vout': asset_vout}],
+            {recipient: {'transfer': {'SHAREDASSET': 40}}, recipient_pq: SAT,
+             change: anchor_value - FEE - SAT})
+
+        # Without the anchor input consensus refuses the move, even when
+        # classical RVN pays the pin and the fee
+        classic = node.getnewaddress()
+        fee_input, fee_value = self.fund(classic, 2)
         no_anchor = node.createrawtransaction(
-            [{'txid': txid, 'vout': asset_vout}],
-            {recipient: {'transfer': {'SHAREDASSET': 40}}})
+            [fee_input, {'txid': txid, 'vout': asset_vout}],
+            {recipient: {'transfer': {'SHAREDASSET': 40}}, recipient_pq: SAT,
+             classic: fee_value - FEE - SAT})
         assert_raises_rpc_error(-26, 'bad-pq-asset-anchor', node.sendrawtransaction, no_anchor)
 
         first = self.nodes[0].signrawtransaction(raw)

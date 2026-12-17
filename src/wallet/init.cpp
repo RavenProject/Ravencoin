@@ -25,6 +25,7 @@ std::string GetWalletHelpString(bool showDebug)
                                                                             "fee above that is limited by the fee estimate for the longest target"),
                                                                             CURRENCY_UNIT, FormatMoney(DEFAULT_DISCARD_FEE)));
     strUsage += HelpMessageOpt("-disablewallet", _("Do not load the wallet and disable wallet RPC calls"));
+    strUsage += HelpMessageOpt("-pqpinamount=<amt>", strprintf(_("RVN paid as the pin to each post-quantum address a wallet transaction pays an asset to, unless the transaction already pays it RVN; at least 1 sat (default: %s)"), FormatMoney(DEFAULT_PQ_PIN_AMOUNT)));
     strUsage += HelpMessageOpt("-fallbackfee=<amt>", strprintf(_("A fee rate (in %s/kB) that will be used when fee estimation has insufficient data (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_FALLBACK_FEE)));
     strUsage += HelpMessageOpt("-keypool=<n>", strprintf(_("Set key pool size to <n> (default: %u)"), DEFAULT_KEYPOOL_SIZE));
     strUsage += HelpMessageOpt("-mintxfee=<amt>", strprintf(_("Fees (in %s/kB) smaller than this are considered zero fee for transaction creation (default: %s)"), CURRENCY_UNIT, FormatMoney(DEFAULT_TRANSACTION_MINFEE)));
@@ -142,6 +143,13 @@ bool WalletParameterInteraction()
             InitWarning(AmountHighWarn("-discardfee") + " " +
                         _("This is the transaction fee you may discard if change is smaller than dust at this level"));
         CWallet::m_discard_rate = CFeeRate(nFeePerK);
+    }
+    if (gArgs.IsArgSet("-pqpinamount"))
+    {
+        CAmount nPin = 0;
+        if (!ParseMoney(gArgs.GetArg("-pqpinamount", ""), nPin) || nPin < 1)
+            return InitError(strprintf(_("Invalid amount for -pqpinamount=<amount>: '%s' (must be at least 0.00000001)"),
+                                       gArgs.GetArg("-pqpinamount", "")));
     }
     if (gArgs.IsArgSet("-paytxfee"))
     {

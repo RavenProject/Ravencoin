@@ -88,13 +88,11 @@ class AssetAuthRestrictedP2AHTest(RavenTestFramework):
         base = "P2AHCUST"
         restricted = self.setup_restricted(qual, base, 5000)
 
-        # The wallet refuses this transfer once it knows the preimage: the owner
-        # token is what spends the P2AH, so sending it there would lock it.
-        # Learn the address only after the token has moved.
-        p2ah = n0.createassetauthaddress(1, [base + "!"])['address']
+        # Put the P2AH on chain with a deposit of the base asset. (Depositing the
+        # owner token it names would be a loop, refused by wallet and consensus.)
+        p2ah = n0.addassetauthaddress(1, [base + "!"])['address']
         self.fund_anchors(base + "!")
-        txid = n0.transfer(base + "!", 1, p2ah)[0]
-        n0.addassetauthaddress(1, [base + "!"])
+        txid = n0.transfer(base, 1, p2ah)[0]
         self.mine()
 
         # A P2AH has no 20-byte legacy twin. The old model let a qualifier on a
@@ -125,11 +123,10 @@ class AssetAuthRestrictedP2AHTest(RavenTestFramework):
         base = "P2AHGATE"
         restricted = self.setup_restricted(qual, base, 1000)
 
-        # A wallet that knows the preimage refuses this transfer, so it learns it afterwards.
-        p2ah = n0.createassetauthaddress(1, [base + "!"])['address']
+        # The P2AH is on chain, holding a deposit of the base asset
+        p2ah = n0.addassetauthaddress(1, [base + "!"])['address']
         self.fund_anchors(base + "!")
-        n0.transfer(base + "!", 1, p2ah)
-        n0.addassetauthaddress(1, [base + "!"])
+        n0.transfer(base, 1, p2ah)
         self.mine()
 
         self.fund_anchors(restricted)

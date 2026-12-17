@@ -1,12 +1,17 @@
 #!/usr/bin/env python3
 # Regression tests for the P2AH review fixes:
-#   T1 cycle-safe spendassetauth resolution (no node crash)
+#   T1 owner-token cycles can't be built (wallet and consensus refuse), and the
+#      resolver still works on the acyclic chain next to them (no node crash)
 #   T2 third-party inbound transfers reach the watching wallet and are spendable
 #   T3 typed null-data tags/freeze on P2AH addresses (restricted integration)
 #   T4 address-index type 3 (direct + asset-carrying P2AH), incl. reorg symmetry
 #
 # RIP-25 model: P2AH is native witness v4, assets go to protected destinations
 # and authorization must root at a protected owner token at a PQ key or script.
+from decimal import Decimal
+
+from test_framework.messages import CTransaction, CTxOut, from_hex
+from test_framework.rip25 import push
 from test_framework.test_framework import RavenTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -26,9 +31,13 @@ class AssetAuthFixesTest(RavenTestFramework):
         self.sync_all()
 
     def issue_root(self, name, quantity=100):
-        """Issue an asset whose owner token sits at a PQ key of node 0."""
+        """Issue an asset whose owner token sits at a PQ key of node 0. The wallet's issue
+        pays the anchor to that key with the asset: a P2AH can only be built from owners
+        at an anchored PQ program. The 2 RVN sent afterwards is ordinary."""
         holder = self.nodes[0].getnewpqassetaddress()
         self.nodes[0].issue(name, quantity, holder)
+        self.mine()
+        self.nodes[0].sendtoaddress(holder.split('|')[1], 2)
         self.mine()
         self.holders[name] = holder
         self.holders[name + '!'] = holder
@@ -53,37 +62,65 @@ class AssetAuthFixesTest(RavenTestFramework):
         n0.generate(10)
         self.sync_all()
 
+    def hand_move_owner_to_p2ah(self, owner, p2ah):
+        """Move an owner token from its PQ holder into a P2AH by hand, revealing
+        the P2AH's preimage in an auth-chain carrier, so consensus judges it."""
+        n0 = self.nodes[0]
+        outpoint = n0.listmyassets(owner, True)[owner]['outpoints'][0]
+        pq = self.holders[owner].split('|')[1]
+        # A fresh ordinary RVN coin at the holder pays the funded-input rule. The holder's
+        # anchor (set by the issue) stays put: spending it while the asset stays there
+        # would need it written back.
+        txid = n0.sendtoaddress(pq, 2)
+        self.mine()
+        anchor = [u for u in n0.listunspent(1, 9999999, [pq]) if u['txid'] == txid][0]
+        raw = n0.createrawtransaction(
+            [{'txid': outpoint['txid'], 'vout': outpoint['vout']},
+             {'txid': anchor['txid'], 'vout': anchor['vout']}],
+            {p2ah['address']: {'transfer': {owner: 1}},
+             n0.getnewaddress(): anchor['amount'] - Decimal('0.1')})
+        tx = from_hex(CTransaction(), raw)
+        # OP_RETURN OP_4 <preimage>: the carrier the wallet appends itself
+        tx.vout.append(CTxOut(0, bytes([0x6a, 0x54]) + push(bytes.fromhex(p2ah['preimage']))))
+        signed = n0.signrawtransaction(tx.serialize().hex())
+        assert_equal(signed['complete'], True)
+        return signed['hex']
+
     def t_cycle_safety(self):
         n0 = self.nodes[0]
         self.issue_root("CYCA")
         self.issue_root("CYCX")
         self.issue_root("CYCY")
-        self.fund_anchors("CYCA")
 
-        # self-cycle: P2AH address whose own preimage names CYCA!, holding CYCA!
-        # A wallet that knows the preimage refuses this transfer, so it learns it afterwards.
-        x = n0.createassetauthaddress(1, ["CYCA!"])['address']
-        n0.transfer("CYCA!", 1, x)
-        n0.addassetauthaddress(1, ["CYCA!"])
-        n0.sendtoaddress(x, 1)
-        self.mine()
-        # A cycle has no PQ root: the resolver has to terminate and refuse
-        assert_raises_rpc_error(-4, "Wallet cannot authorize this spend",
-                                n0.spendassetauth, x, {n0.getnewaddress(): 0.5})
+        # self-cycle: a P2AH whose preimage names CYCA!, holding CYCA!. It has no
+        # PQ root, so neither the wallet nor consensus lets the cycle form.
+        x = n0.addassetauthaddress(1, ["CYCA!"])
+        assert_raises_rpc_error(-25, "lock it permanently", n0.transfer, "CYCA!", 1, x['address'])
+        assert_raises_rpc_error(-26, "bad-txns-assetauth-chain", n0.sendrawtransaction,
+                                self.hand_move_owner_to_p2ah("CYCA!", x))
         n0.ping()  # raises if the node died
 
-        # cross-cycle: X(pre CYCX!) holds CYCY!, Y(pre CYCY!) holds CYCX!
-        xx = n0.addassetauthaddress(1, ["CYCX!"])['address']
-        yy = n0.addassetauthaddress(1, ["CYCY!"])['address']
-        self.fund_anchors("CYCY")
-        n0.transfer("CYCY!", 1, xx)
+        # cross-cycle: X(pre CYCX!) holds CYCY!, Y(pre CYCY!) would hold CYCX!
+        xx = n0.addassetauthaddress(1, ["CYCX!"])
+        yy = n0.addassetauthaddress(1, ["CYCY!"])
+        # The first leg traces (CYCX! is at an anchored PQ key) and is accepted
+        n0.transfer("CYCY!", 1, xx['address'])
+        n0.sendtoaddress(xx['address'], 1)
         self.mine()
-        self.fund_anchors("CYCX")
-        n0.transfer("CYCX!", 1, yy)
-        n0.sendtoaddress(xx, 1)
+        # Closing the loop is refused by the wallet and by consensus
+        assert_raises_rpc_error(-25, "lock it permanently", n0.transfer, "CYCX!", 1, yy['address'])
+        assert_raises_rpc_error(-26, "bad-txns-assetauth-chain", n0.sendrawtransaction,
+                                self.hand_move_owner_to_p2ah("CYCX!", yy))
+        n0.ping()
+
+        # The resolver terminates on what is left: CYCA! never left its key, so x
+        # spends with it, and xx spends through CYCX!
+        n0.sendtoaddress(x['address'], 1)
         self.mine()
-        assert_raises_rpc_error(-4, "Wallet cannot authorize this spend",
-                                n0.spendassetauth, xx, {n0.getnewaddress(): 0.5})
+        assert_equal(n0.spendassetauth(x['address'], {n0.getnewaddress(): 0.5})['owner_assets_moved'], ["CYCA!"])
+        self.mine()
+        assert_equal(n0.spendassetauth(xx['address'], {n0.getnewaddress(): 0.5})['owner_assets_moved'], ["CYCX!"])
+        self.mine()
         n0.ping()
         print("T1 cycle safety: OK")
 
@@ -131,10 +168,10 @@ class AssetAuthFixesTest(RavenTestFramework):
         self.issue_root("QTFW")
         self.fund_anchors("QTFW!", "#QTFX")
 
-        # A wallet that knows the preimage refuses this transfer, so it learns it afterwards.
-        p2ah = n0.createassetauthaddress(1, ["QTFW!"])['address']
-        n0.transfer("QTFW!", 1, p2ah)
-        n0.addassetauthaddress(1, ["QTFW!"])
+        # Put the P2AH on chain with a deposit. (Depositing QTFW! itself would be a
+        # loop: the vault names the token it would hold.)
+        p2ah = n0.addassetauthaddress(1, ["QTFW!"])['address']
+        n0.transfer("QTFW", 1, p2ah)
         self.mine()
 
         # P2AH addresses use typed null-data; tagging must succeed after assetauth is active
@@ -159,7 +196,8 @@ class AssetAuthFixesTest(RavenTestFramework):
     def t_address_index_type3(self):
         n0, n2 = self.nodes[0], self.nodes[2]
 
-        # Direct P2AH RVN output
+        # Direct P2AH RVN output. Its mover has to exist at an anchored PQ key.
+        self.issue_root("AIXW")
         p2ah = n0.addassetauthaddress(1, ["AIXW!"])['address']
         fund_txid = n0.sendtoaddress(p2ah, 1.23)
         n0.generate(1)

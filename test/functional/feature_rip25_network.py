@@ -55,8 +55,9 @@ COIN = 100000000
 PEER_VERSION = 70028
 SIG_ITEM = b'\xcd' * 2421
 KEY_ITEM = b'\xab' * 1312
-# A v3 script without signatures, so a test can build many spends itself. The discount
-# is granted by size, so these count the same as a real single-key spend.
+# A v3 script without signatures, so a test can build many spends itself. It only looks
+# like a single-key spend: since B16 the discount needs a known template, so it earns
+# none. Tests of the discount use template_coins(), which node 0's wallet signs.
 PQ_SHAPED_SCRIPT = bytes([0x4d]) + len(KEY_ITEM).to_bytes(2, 'little') + KEY_ITEM + bytes([OP_DROP, OP_DROP, OP_1])
 
 
@@ -67,6 +68,19 @@ def push(data):
     if size <= 0xff:
         return bytes([0x4c, size]) + data
     return bytes([0x4d]) + size.to_bytes(2, 'little') + data
+
+
+PIN = Decimal('0.00000001')  # the wallet's default pin
+
+
+def with_pins(outputs):
+    """createrawtransaction outputs plus a pin for each PQ asset destination ("holder|address")
+    paid an asset: createrawtransaction adds none, and consensus needs one (bad-pq-pin-missing)."""
+    result = dict(outputs)
+    for destination, amount in outputs.items():
+        if isinstance(amount, dict) and '|' in destination:
+            result.setdefault(destination.split('|')[1], PIN)
+    return result
 
 
 def v3_output(script):
@@ -289,6 +303,32 @@ class NetworkTest(RavenTestFramework):
         sig = push(b'\x51') if output is None else b''
         return [Coin(tx.hash, n, amount, sig) for n in range(count)]
 
+    def template_script(self):
+        """A 1-of-1 v3 script held by node 0's wallet: a known discount template (B16)."""
+        if getattr(self, '_template_script', None) is None:
+            node = self.nodes[0]
+            info = node.addpqmultisigaddress(1, [node.getnewpqaddress()])
+            self._template_script = bytes.fromhex(info['witness_script'])
+        return self._template_script
+
+    def template_coins(self, count, value):
+        """count coins at the template script, locked so wallet sends leave them alone."""
+        coins = self.pool_coins(count, value, output=v3_output(self.template_script()))
+        self.nodes[0].lockunspent(False, [{'txid': coin.txid, 'vout': coin.vout} for coin in coins])
+        return coins
+
+    def template_spend(self, coins, outputs):
+        """A spend of template coins, signed by node 0's wallet: one ML-DSA signature each."""
+        spk = v3_output(self.template_script()).hex()
+        tx = self.spend(coins, outputs)
+        prevtxs = [{'txid': coin.txid, 'vout': coin.vout, 'scriptPubKey': spk,
+                    'amount': Decimal(coin.value) / COIN} for coin in coins]
+        signed = self.nodes[0].signrawtransaction(tx.serialize_with_witness().hex(), prevtxs)
+        assert signed['complete'], signed.get('errors')
+        result = from_hex(CTransaction(), signed['hex'])
+        result.rehash()
+        return result
+
     def outpoint_paying(self, txid, address):
         for out in self.nodes[0].getrawtransaction(txid, True)['vout']:
             if address in out['scriptPubKey'].get('addresses', []):
@@ -342,8 +382,9 @@ class NetworkTest(RavenTestFramework):
         node.issue(forms['root'], 1000, forms['key_holder'])
         node.issue(forms['script_asset'], 1000, forms['script_holder']['asset_destination'])
         self.mine(node=node)
-        forms['vault'] = node.addassetauthaddress(1, [forms['root'] + '!'])['address']
+        # Anchor the root first: only an owner at an anchored PQ key can sign a P2AH
         self.refund_forms(forms, node, first=True)
+        forms['vault'] = node.addassetauthaddress(1, [forms['root'] + '!'])['address']
         node.transfer(forms['root'], 100, forms['vault'])
         self.mine(node=node)
         self.refund_forms(forms, node)
@@ -543,7 +584,9 @@ class NetworkTest(RavenTestFramework):
         self.sync()
 
         self.log.info('Blocktxn with the witness stripped must not poison the block')
-        coin = [u for u in node0.listunspent(1, 9999999, [forms['script_holder']['address']])][0]
+        # A v3 coin that holds only RVN: script_holder's RVN is bound to its asset and
+        # can't be spent alone
+        coin = node0.listunspent(1, 9999999, [forms['v3']['address'], forms['v3big']['address']])[0]
         unknown = signed(coin)
         block = self.make_block([unknown])
         stripped = copy.deepcopy(unknown)
@@ -633,12 +676,14 @@ class NetworkTest(RavenTestFramework):
         return max(scores) if scores else 0
 
     def wait_for_punishment(self, peer, node, timeout=30):
-        """Waits until the node drops or scores the peer; the caller checks which happened."""
+        """Waits until the node drops or scores the peer. Returns whether it did: a scored
+        local peer is dropped right after, and then neither shows any more."""
         try:
             wait_until(lambda: not peer.connected or self.banscore(node) >= 100, timeout=timeout,
                        err_msg="peer was neither disconnected nor scored")
+            return True
         except AssertionError:
-            pass
+            return False
 
     def test_orphan_bad_child_punishes_sender(self):
         self.log.info('An orphan with a corrupt signature punishes its sender once its parent arrives')
@@ -658,8 +703,8 @@ class NetworkTest(RavenTestFramework):
         assert txs[1].hash not in node1.getrawmempool()
         # Same result as a direct relay of an invalid v3 spend: see test_policy_failures_do_not_ban.
         # A local peer is disconnected rather than banned, so a ping cannot be used to sync here.
-        self.wait_for_punishment(bad_sender, node1)
-        self.check(not bad_sender.connected or self.banscore(node1) >= 100,
+        punished = self.wait_for_punishment(bad_sender, node1)
+        self.check(punished,
                    'the sender of an orphan with a corrupt v3 signature was not punished')
         self.check(good_sender.connected, 'the sender of the valid parent lost its connection')
         node1.clearbanned()
@@ -692,14 +737,14 @@ class NetworkTest(RavenTestFramework):
         inputs = [anchor, {'txid': coin[0], 'vout': coin[1]}]
 
         spend_a = node0.signrawtransaction(node0.createrawtransaction(
-            inputs, {to_a: {'transfer': {name: 100}}, node0.getnewpqaddress(): value - fee}))
+            inputs, with_pins({to_a: {'transfer': {name: 100}}, node0.getnewpqaddress(): value - fee})))
         assert_equal(spend_a['complete'], True)
         txid_a = node0.sendrawtransaction(spend_a['hex'])
         tip_a = node0.generate(1)[0]
 
         spend_b = node1.signrawtransaction(node1.createrawtransaction(
-            inputs, {to_b: {'transfer': {name: 60}}, to_b2: {'transfer': {name: 40}},
-                     node1.getnewpqaddress(): value - fee}))
+            inputs, with_pins({to_b: {'transfer': {name: 60}}, to_b2: {'transfer': {name: 40}},
+                               node1.getnewpqaddress(): value - fee})))
         assert_equal(spend_b['complete'], True)
         txid_b = node1.sendrawtransaction(spend_b['hex'])
         node1.generate(2)
@@ -780,7 +825,8 @@ class NetworkTest(RavenTestFramework):
 
         def spend(sequence, fee, destination):
             inputs = [dict(anchor, sequence=sequence), {'txid': coin[0], 'vout': coin[1], 'sequence': sequence}]
-            raw = node.createrawtransaction(inputs, {destination: {'transfer': {name: 100}}, change: value - fee})
+            raw = node.createrawtransaction(inputs, with_pins({destination: {'transfer': {name: 100}},
+                                                               change: value - fee}))
             signed = node.signrawtransaction(raw)
             assert_equal(signed['complete'], True)
             return signed['hex']
@@ -1048,7 +1094,12 @@ class NetworkTest(RavenTestFramework):
             tx = CTransaction()
             tx.vin.append(CTxIn(COutPoint(int(coin_ref[0], 16), coin_ref[1]), b'', 0xffffffff))
             amount = 5
-            tx.vout.append(self.output_for(wallet, wallet.getnewpqassetaddress(), {'transfer': {name: amount}}))
+            destination = wallet.getnewpqassetaddress()
+            tx.vout.append(self.output_for(wallet, destination, {'transfer': {name: amount}}))
+            # With its pin (0 RVN: no input pays for more), so the block is refused for the
+            # missing anchor or preimage and not for the missing pin
+            pin = bytes.fromhex(wallet.validateaddress(destination.split('|')[1])['scriptPubKey'])
+            tx.vout.append(CTxOut(0, pin))
             tx.rehash()
             return tx
 
@@ -1138,14 +1189,13 @@ class NetworkTest(RavenTestFramework):
         self.log.info('A template full of mixed forms: its reported costs, and a block built from it')
         node = self.nodes[0]
         # Coins first: an ordinary send can spend the anchors forms() funds
-        coins = self.pool_coins(60, Decimal('1'), output=v3_output(PQ_SHAPED_SCRIPT))
+        coins = self.template_coins(60, Decimal('1'))
         forms = self.forms()
         p2sh = bytes.fromhex(node.validateaddress(node.decodescript('51')['p2sh'])['scriptPubKey'])
         moved = self.move_all_forms(forms, self.nodes[1])
         shaped = {}
         for coin in coins:
-            coin.witness = [SIG_ITEM, PQ_SHAPED_SCRIPT]
-            tx = self.spend([coin], [CTxOut(coin.value - 2000000, p2sh)])
+            tx = self.template_spend([coin], [CTxOut(coin.value - 2000000, p2sh)])
             shaped[node.sendrawtransaction(tx.serialize_with_witness().hex())] = tx
         for _ in range(25):
             node.sendtoaddress(node.getnewpqaddress(), Decimal('0.5'))
@@ -1153,7 +1203,7 @@ class NetworkTest(RavenTestFramework):
         assert_equal(template['weightlimit'], 12000000)
         by_id = {tx['txid']: tx for tx in template['transactions']}
         self.check(set(moved.values()) <= set(by_id), 'template lacks some of the forms')
-        self.check(set(shaped) <= set(by_id), 'template lacks some shaped v3 spends')
+        self.check(set(shaped) <= set(by_id), 'template lacks some single-key v3 spends')
         one = shaped[next(iter(shaped))]
         raw = len(one.serialize_without_witness()) * 3 + len(one.serialize_with_witness())
         discount = (len(SIG_ITEM) + len(KEY_ITEM)) * 4 // 8
@@ -1200,12 +1250,11 @@ class NetworkTest(RavenTestFramework):
         sync_blocks(self.main_nodes, timeout=60)
         node = self.nodes[1]
         wallet = self.nodes[0]
-        coins = self.pool_coins(130, Decimal('1'), output=v3_output(PQ_SHAPED_SCRIPT))
+        coins = self.template_coins(130, Decimal('1'))
         p2sh = bytes.fromhex(wallet.validateaddress(wallet.decodescript('51')['p2sh'])['scriptPubKey'])
         txs = []
         for coin in coins:
-            coin.witness = [SIG_ITEM, PQ_SHAPED_SCRIPT]
-            tx = self.spend([coin], [CTxOut(coin.value - 2000000, p2sh)])
+            tx = self.template_spend([coin], [CTxOut(coin.value - 2000000, p2sh)])
             node.sendrawtransaction(tx.serialize_with_witness().hex())
             txs.append(tx)
         template = node.getblocktemplate({'rules': ['segwit']})
@@ -1260,34 +1309,35 @@ class NetworkTest(RavenTestFramework):
             assert_equal(self.nodes[2].getbestblockhash(), exact.hash)
             self.log.info('12 MB block relayed over two P2P hops')
 
-    def discount_blocks(self, count, version_op_script):
-        coins = self.pool_coins(count, Decimal('0.01'), output=version_op_script)
-        for coin in coins:
-            coin.witness = [SIG_ITEM, PQ_SHAPED_SCRIPT]
-        funds = self.pool_coins(1, Decimal('1'))
-        return coins, funds[0]
-
     def test_discount_needs_real_v3_prevouts(self):
-        self.log.info('The discount on a block: granted on v3 coins, refused on identical witnesses at v5 coins')
-        count = 3150
-        v3_coins, fund_a = self.discount_blocks(count, v3_output(PQ_SHAPED_SCRIPT))
-        v5 = bytes([0x55, 32]) + hashlib.sha256(PQ_SHAPED_SCRIPT).digest()
-        v5_coins, fund_b = self.discount_blocks(count, v5)
+        self.log.info('The discount on a block: granted on v3 template coins, refused on identical witnesses at v5 coins')
+        count, chunk = 3150, 150
+        v3_coins = self.template_coins(count, Decimal('0.01'))
+        v5 = bytes([0x55, 32]) + hashlib.sha256(self.template_script()).digest()
+        v5_coins = self.pool_coins(count, Decimal('0.01'), output=v5)
         p2sh = bytes.fromhex(self.nodes[0].validateaddress(self.nodes[0].decodescript('51')['p2sh'])['scriptPubKey'])
+        real = [self.template_spend(v3_coins[start:start + chunk], [CTxOut(1000000, p2sh)])
+                for start in range(0, count, chunk)]
+        fake = []
+        for index, tx in enumerate(real):
+            coins = v5_coins[index * chunk:(index + 1) * chunk]
+            for coin, wit in zip(coins, tx.wit.vtxinwit):
+                coin.witness = list(wit.scriptWitness.stack)
+            fake.append(self.spend(coins, [CTxOut(1000000, p2sh)]))
 
-        fake = self.spend(v5_coins, [CTxOut(1000000, p2sh)])
-        total = len(fake.serialize_with_witness())
-        raw = len(fake.serialize_without_witness()) * 3 + total
-        self.log.info('Each block carries %d bytes and %d WU raw, %d WU with the discount', total, raw,
-                      raw - count * ((len(SIG_ITEM) + len(KEY_ITEM)) * 4 // 8))
-        assert raw > 12000000 > total
+        fake_block = self.make_block(fake)
+        total = len(fake_block.serialize(with_witness=True))
+        raw = block_weight(fake_block)
+        discount = count * ((len(SIG_ITEM) + len(KEY_ITEM)) * 4 // 8)
+        self.log.info('Each block carries %d bytes and %d WU raw, %d WU with the discount', total, raw, raw - discount)
+        assert raw > 12000000 > total and raw - discount < 12000000, (raw, total, discount)
         tip = self.nodes[0].getbestblockhash()
-        result = self.submit_block(self.make_block([fake]))
+        result = self.submit_block(fake_block)
         self.check(result is not None and 'bad-blk-weight' in result,
                    'identical witnesses on v5 coins got the discount: %s' % result)
         assert_equal(self.nodes[0].getbestblockhash(), tip)
-        real = self.spend(v3_coins, [CTxOut(1000000, p2sh)])
-        block = self.make_block([real])
+        block = self.make_block(real)
+        assert block_weight(block) > 12000000, block_weight(block)
         result = self.submit_block(block)
         self.check(result is None, 'v3 block under the discounted limit refused: %s' % result)
         if result is None:
@@ -1608,6 +1658,9 @@ class NetworkTest(RavenTestFramework):
         auth_root = self.name('AUTH')
         auth_holder = node.getnewpqassetaddress()
         node.issue(auth_root, 10, auth_holder)
+        self.mine()
+        # Anchor the root, so it traces back and can sign the vault
+        node.sendtoaddress(auth_holder.split('|')[1], 20)
         self.mine()
         vault = node.addassetauthaddress(1, [auth_root + '!'])['address']
         info['vault'] = vault

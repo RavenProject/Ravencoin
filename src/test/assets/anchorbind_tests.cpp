@@ -82,213 +82,216 @@ static bool Accept(const CMutableTransaction& mtx, const std::vector<Coin>& coin
     return ApplyPQAnchorBind(tx, coins, view, ACTIVATION, nHeight, reason);
 }
 
-static CAnchorBindState Count(const MapBindView& view, int nVersion, const uint256& program)
+static CAnchorBindState Batch(const MapBindView& view, const CTransaction& tx, const uint256& program)
 {
     CAnchorBindState state;
-    view.Get(CAnchorBindKey(static_cast<unsigned char>(nVersion), program), state);
+    view.Get(CAnchorBindKey(tx.GetHash(), 2, program), state);
     return state;
+}
+
+std::vector<Coin> Funding()
+{
+    return std::vector<Coin>(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
 }
 
 } // namespace
 
 BOOST_FIXTURE_TEST_SUITE(anchorbind_tests, BasicTestingSetup)
 
-BOOST_AUTO_TEST_CASE(first_pair_binds_and_a_later_deposit_is_rejected)
+BOOST_AUTO_TEST_CASE(an_asset_paid_to_a_pq_address_needs_its_pin)
 {
     MapBindView view;
     const uint256 program = Program(1);
     std::string reason;
 
-    CMutableTransaction create;
-    create.vin.emplace_back(COutPoint(uint256S("01"), 0));
-    create.vout.emplace_back(0, Protected("BIND!", OWNER_ASSET_AMOUNT, program, 2));
-    create.vout.emplace_back(COIN, Native(program, 2));
-    std::vector<Coin> dummy(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
-    BOOST_CHECK(Accept(create, dummy, view, true, ACTIVATION, reason));
-    CAnchorBindState bound = Count(view, 2, program);
-    BOOST_CHECK(bound.IsBound());
-    BOOST_CHECK_EQUAL(bound.nAnchors, 1u);
-    BOOST_CHECK_EQUAL(bound.nAssets, 1u);
+    CMutableTransaction unpinned;
+    unpinned.vin.emplace_back(COutPoint(uint256S("01"), 0));
+    unpinned.vout.emplace_back(0, Protected("PIN", COIN, program, 2));
+    BOOST_CHECK(!Accept(unpinned, Funding(), view, true, ACTIVATION, reason));
+    BOOST_CHECK_EQUAL(reason, "bad-pq-pin-missing");
+    // Before enforcement it is recorded as an untracked batch.
+    BOOST_CHECK(Accept(unpinned, Funding(), view, false, ACTIVATION, reason));
+    BOOST_CHECK(view.states.empty());
 
-    CMutableTransaction deposit;
-    deposit.vin.emplace_back(COutPoint(uint256S("02"), 0));
-    deposit.vout.emplace_back(COIN, Native(program, 2));
-    BOOST_CHECK(!Accept(deposit, dummy, view, true, ACTIVATION + 1, reason));
-    BOOST_CHECK(reason == "bad-pq-anchor-bind-output");
-    BOOST_CHECK_EQUAL(Count(view, 2, program).nAnchors, 1u);
+    // A 1 sat pin, after the assets: the pin is the first RVN output to the program.
+    CMutableTransaction pinned;
+    pinned.vin.emplace_back(COutPoint(uint256S("02"), 0));
+    pinned.vout.emplace_back(0, Protected("PIN", COIN, program, 2));
+    pinned.vout.emplace_back(0, Protected("PIN!", OWNER_ASSET_AMOUNT, program, 2));
+    pinned.vout.emplace_back(1, Native(program, 2));
+    pinned.vout.emplace_back(COIN, Native(program, 2));
+    BOOST_REQUIRE(Accept(pinned, Funding(), view, true, ACTIVATION, reason));
+    const CAnchorBindState batch = Batch(view, CTransaction(pinned), program);
+    BOOST_CHECK_EQUAL(batch.nPin, 2u);
+    BOOST_CHECK(batch.vLinked == std::vector<uint32_t>({0, 1}));
+    BOOST_CHECK(IsLivePQPin(view, COutPoint(CTransaction(pinned).GetHash(), 2), Native(program, 2)));
+    BOOST_CHECK(!IsLivePQPin(view, COutPoint(CTransaction(pinned).GetHash(), 3), Native(program, 2)));
 }
 
-BOOST_AUTO_TEST_CASE(anchor_alone_cannot_be_spent_or_paid)
+BOOST_AUTO_TEST_CASE(a_pin_leaves_only_with_the_rest_of_its_batch)
 {
-    MapBindView view;
+    MapBindView seed;
     const uint256 program = Program(2);
-    CAnchorBindState seeded;
-    seeded.nAnchors = 1;
-    seeded.nAssets = 2;
-    view.Set(CAnchorBindKey(2, program), seeded);
-
-    CMutableTransaction spend;
-    spend.vin.emplace_back(COutPoint(uint256S("03"), 0));
-    spend.vout.emplace_back(COIN / 2, CScript() << OP_TRUE);
-    std::vector<Coin> coins(1, SpentCoin(Native(program, 2), COIN, ACTIVATION));
     std::string reason;
-    BOOST_CHECK(!Accept(spend, coins, view, true, ACTIVATION, reason));
-    BOOST_CHECK(reason == "bad-pq-anchor-bind-spend");
+    CMutableTransaction create;
+    create.vin.emplace_back(COutPoint(uint256S("03"), 0));
+    create.vout.emplace_back(0, Protected("PIN", COIN, program, 2));
+    create.vout.emplace_back(0, Protected("PIN", COIN, program, 2));
+    create.vout.emplace_back(1, Native(program, 2));
+    BOOST_REQUIRE(Accept(create, Funding(), seed, true, ACTIVATION, reason));
+    const uint256 txid = CTransaction(create).GetHash();
+    const Coin asset = SpentCoin(Protected("PIN", COIN, program, 2), 0, ACTIVATION);
+    const Coin pin = SpentCoin(Native(program, 2), 1, ACTIVATION);
+    const Coin gas = SpentCoin(CScript() << OP_TRUE, COIN, ACTIVATION);
 
-    CMutableTransaction payAsset;
-    payAsset.vin.emplace_back(COutPoint(uint256S("04"), 0));
-    payAsset.vout.emplace_back(0, Protected("BIND", 5 * COIN, program, 2));
-    std::vector<Coin> other(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
-    BOOST_CHECK(!Accept(payAsset, other, view, true, ACTIVATION, reason));
-    BOOST_CHECK(reason == "bad-pq-anchor-bind-output");
-    BOOST_CHECK_EQUAL(Count(view, 2, program).nAssets, 2u);
+    // The pin with one of two assets.
+    {
+        MapBindView view = seed;
+        CMutableTransaction tx;
+        tx.vin.emplace_back(COutPoint(txid, 2));
+        tx.vin.emplace_back(COutPoint(txid, 0));
+        tx.vin.emplace_back(COutPoint(uint256S("04"), 0));
+        tx.vout.emplace_back(0, Protected("PIN", COIN, Program(9), 2));
+        tx.vout.emplace_back(1, Native(Program(9), 2));
+        BOOST_CHECK(!Accept(tx, {pin, asset, gas}, view, true, ACTIVATION + 1, reason));
+        BOOST_CHECK_EQUAL(reason, "bad-pq-pin-spend");
+    }
+    // The pin with the whole batch: the batch is gone.
+    {
+        MapBindView view = seed;
+        CMutableTransaction tx;
+        tx.vin.emplace_back(COutPoint(txid, 2));
+        tx.vin.emplace_back(COutPoint(txid, 0));
+        tx.vin.emplace_back(COutPoint(txid, 1));
+        tx.vout.emplace_back(0, Protected("PIN", 2 * COIN, Program(9), 2));
+        tx.vout.emplace_back(1, Native(Program(9), 2));
+        BOOST_CHECK(Accept(tx, {pin, asset, asset}, view, true, ACTIVATION + 1, reason));
+        BOOST_CHECK(Batch(view, CTransaction(create), program).IsEmpty());
+    }
+    // Batch assets can leave without the pin; after the last one the pin is ordinary.
+    {
+        MapBindView view = seed;
+        CMutableTransaction first;
+        first.vin.emplace_back(COutPoint(txid, 0));
+        first.vin.emplace_back(COutPoint(uint256S("05"), 0));
+        first.vout.emplace_back(0, Protected("PIN", COIN, Program(9), 2));
+        first.vout.emplace_back(1, Native(Program(9), 2));
+        BOOST_REQUIRE(Accept(first, {asset, gas}, view, true, ACTIVATION + 1, reason));
+        BOOST_CHECK(Batch(view, CTransaction(create), program).vLinked == std::vector<uint32_t>({1}));
+
+        CMutableTransaction pinOnly;
+        pinOnly.vin.emplace_back(COutPoint(txid, 2));
+        pinOnly.vout.emplace_back(0, CScript() << OP_TRUE);
+        BOOST_CHECK(!Accept(pinOnly, {pin}, view, true, ACTIVATION + 2, reason));
+        BOOST_CHECK_EQUAL(reason, "bad-pq-pin-spend");
+
+        CMutableTransaction last;
+        last.vin.emplace_back(COutPoint(txid, 1));
+        last.vin.emplace_back(COutPoint(uint256S("06"), 0));
+        last.vout.emplace_back(0, Protected("PIN", COIN, Program(9), 2));
+        last.vout.emplace_back(1, Native(Program(9), 2));
+        BOOST_REQUIRE(Accept(last, {asset, gas}, view, true, ACTIVATION + 2, reason));
+        BOOST_CHECK(Accept(pinOnly, {pin}, view, true, ACTIVATION + 3, reason));
+    }
 }
 
-BOOST_AUTO_TEST_CASE(moving_an_asset_may_refresh_the_anchor_once)
+BOOST_AUTO_TEST_CASE(other_deposits_carry_their_own_pin)
 {
     MapBindView view;
     const uint256 program = Program(3);
     std::string reason;
+    CMutableTransaction mine;
+    mine.vin.emplace_back(COutPoint(uint256S("07"), 0));
+    mine.vout.emplace_back(0, Protected("PIN", COIN, program, 2));
+    mine.vout.emplace_back(1, Native(program, 2));
+    BOOST_REQUIRE(Accept(mine, Funding(), view, true, ACTIVATION, reason));
+    CMutableTransaction dust;
+    dust.vin.emplace_back(COutPoint(uint256S("08"), 0));
+    dust.vout.emplace_back(0, Protected("DUST", 1, program, 2));
+    dust.vout.emplace_back(1, Native(program, 2));
+    BOOST_REQUIRE(Accept(dust, Funding(), view, true, ACTIVATION + 1, reason));
 
-    CMutableTransaction create;
-    create.vin.emplace_back(COutPoint(uint256S("05"), 0));
-    create.vout.emplace_back(0, Protected("BIND", 10 * COIN, program, 2));
-    create.vout.emplace_back(COIN, Native(program, 2));
-    std::vector<Coin> dummy(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
-    BOOST_REQUIRE(Accept(create, dummy, view, true, ACTIVATION, reason));
-
+    // My pin leaves with my asset alone; the dust batch is untouched.
+    const uint256 txid = CTransaction(mine).GetHash();
     CMutableTransaction move;
-    move.vin.emplace_back(COutPoint(uint256S("06"), 0));
-    move.vin.emplace_back(COutPoint(uint256S("07"), 1));
-    move.vout.emplace_back(0, Protected("BIND", 4 * COIN, program, 2));
-    move.vout.emplace_back(0, Protected("BIND", 6 * COIN, Program(9), 2));
-    move.vout.emplace_back(COIN, Native(program, 2));
-    std::vector<Coin> spent;
-    spent.push_back(SpentCoin(Protected("BIND", 10 * COIN, program, 2), 0, ACTIVATION));
-    spent.push_back(SpentCoin(Native(program, 2), COIN, ACTIVATION));
-    BOOST_CHECK(Accept(move, spent, view, true, ACTIVATION + 1, reason));
-    CAnchorBindState after = Count(view, 2, program);
-    BOOST_CHECK(after.IsBound());
-    BOOST_CHECK_EQUAL(after.nAnchors, 1u);
-    BOOST_CHECK_EQUAL(after.nAssets, 1u);
-
-    CMutableTransaction twoAnchors = move;
-    twoAnchors.vout.emplace_back(COIN, Native(program, 2));
-    std::vector<Coin> spentAgain = spent;
-    // The previous move already consumed the counted outputs. Re-seed and reject two native outputs.
-    view.Set(CAnchorBindKey(2, program), after);
-    after.nAnchors = 1;
-    after.nAssets = 1;
-    view.Set(CAnchorBindKey(2, program), after);
-    BOOST_CHECK(!Accept(twoAnchors, spentAgain, view, true, ACTIVATION + 2, reason));
-    BOOST_CHECK(reason == "bad-pq-anchor-bind-output");
+    move.vin.emplace_back(COutPoint(txid, 1));
+    move.vin.emplace_back(COutPoint(txid, 0));
+    move.vout.emplace_back(0, Protected("PIN", COIN, Program(9), 2));
+    move.vout.emplace_back(1, Native(Program(9), 2));
+    std::vector<Coin> coins;
+    coins.push_back(SpentCoin(Native(program, 2), 1, ACTIVATION));
+    coins.push_back(SpentCoin(Protected("PIN", COIN, program, 2), 0, ACTIVATION));
+    BOOST_CHECK(Accept(move, coins, view, true, ACTIVATION + 2, reason));
+    BOOST_CHECK(Batch(view, CTransaction(dust), program).IsBound());
 }
 
-BOOST_AUTO_TEST_CASE(spending_the_pair_without_recreating_it_unlocks_the_program)
+BOOST_AUTO_TEST_CASE(a_coinbase_claim_to_a_pq_address_needs_a_pin)
 {
     MapBindView view;
     const uint256 program = Program(4);
-    CAnchorBindState seeded;
-    seeded.nAnchors = 1;
-    seeded.nAssets = 1;
-    view.Set(CAnchorBindKey(2, program), seeded);
-
-    CMutableTransaction drop;
-    drop.vin.emplace_back(COutPoint(uint256S("08"), 0));
-    drop.vin.emplace_back(COutPoint(uint256S("09"), 1));
-    drop.vout.emplace_back(0, Protected("BIND", COIN, Program(8), 2));
-    drop.vout.emplace_back(COIN, CScript() << OP_TRUE);
-    std::vector<Coin> spent;
-    spent.push_back(SpentCoin(Protected("BIND", COIN, program, 2), 0, ACTIVATION));
-    spent.push_back(SpentCoin(Native(program, 2), COIN, ACTIVATION));
     std::string reason;
-    BOOST_CHECK(Accept(drop, spent, view, true, ACTIVATION, reason));
-    BOOST_CHECK(!Count(view, 2, program).IsBound());
-
-    CMutableTransaction later;
-    later.vin.emplace_back(COutPoint(uint256S("0a"), 0));
-    later.vout.emplace_back(COIN, Native(program, 2));
-    std::vector<Coin> dummy(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
-    BOOST_CHECK(Accept(later, dummy, view, true, ACTIVATION + 1, reason));
-    BOOST_CHECK_EQUAL(Count(view, 2, program).nAnchors, 1u);
-    BOOST_CHECK_EQUAL(Count(view, 2, program).nAssets, 0u);
+    CMutableTransaction coinbase;
+    coinbase.vin.resize(1);
+    coinbase.vin[0].prevout.SetNull();
+    coinbase.vin[0].scriptSig = CScript() << OP_1 << OP_1;
+    coinbase.vout.emplace_back(50 * COIN, CScript() << OP_TRUE);
+    coinbase.vout.emplace_back(0, Protected("MINE", COIN, program, 2));
+    BOOST_CHECK(!Accept(coinbase, {}, view, true, ACTIVATION, reason));
+    BOOST_CHECK_EQUAL(reason, "bad-pq-pin-missing");
+    coinbase.vout.emplace_back(1, Native(program, 2));
+    BOOST_CHECK(Accept(coinbase, {}, view, true, ACTIVATION, reason));
 }
 
-BOOST_AUTO_TEST_CASE(preactivation_coins_and_unenforced_checks_do_not_drift)
+BOOST_AUTO_TEST_CASE(p2ah_outputs_and_preactivation_coins_are_not_pinned)
 {
     MapBindView view;
     const uint256 program = Program(5);
-    CMutableTransaction spendOld;
-    spendOld.vin.emplace_back(COutPoint(uint256S("0b"), 0));
-    spendOld.vout.emplace_back(COIN, Native(program, 2));
-    std::vector<Coin> oldCoin(1, SpentCoin(Native(program, 2), COIN, ACTIVATION - 1));
     std::string reason;
-    BOOST_CHECK(Accept(spendOld, oldCoin, view, true, ACTIVATION, reason));
-    BOOST_CHECK_EQUAL(Count(view, 2, program).nAnchors, 1u);
-    BOOST_CHECK_EQUAL(Count(view, 2, program).nAssets, 0u);
+    CMutableTransaction p2ah;
+    p2ah.vin.emplace_back(COutPoint(uint256S("09"), 0));
+    p2ah.vout.emplace_back(0, Protected("PIN", COIN, program, 4));
+    BOOST_CHECK(Accept(p2ah, Funding(), view, true, ACTIVATION, reason));
+    BOOST_CHECK(view.states.empty());
 
-    CAnchorBindState seeded;
-    seeded.nAnchors = 1;
-    seeded.nAssets = 1;
-    view.Set(CAnchorBindKey(2, program), seeded);
-    CMutableTransaction second;
-    second.vin.emplace_back(COutPoint(uint256S("0c"), 0));
-    second.vout.emplace_back(2 * COIN, Native(program, 2));
-    std::vector<Coin> dummy(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
-    BOOST_CHECK(Accept(second, dummy, view, false, ACTIVATION, reason));
-    BOOST_CHECK_EQUAL(Count(view, 2, program).nAnchors, 2u);
-    CValidationState state;
-    CTransaction tx(second);
-    BOOST_CHECK(!CheckPQAnchorBind(tx, dummy, view, ACTIVATION, ACTIVATION, true, state));
-    BOOST_CHECK(state.GetRejectReason() == "bad-pq-anchor-bind-output");
-}
-
-BOOST_AUTO_TEST_CASE(p2ah_outputs_are_not_anchors)
-{
-    MapBindView view;
-    const uint256 program = Program(6);
-    CMutableTransaction tx;
-    tx.vin.emplace_back(COutPoint(uint256S("0d"), 0));
-    tx.vout.emplace_back(0, Protected("BIND", COIN, program, 4));
-    tx.vout.emplace_back(COIN, CScript() << OP_4 << ToByteVector(program));
-    std::vector<Coin> dummy(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
-    std::string reason;
-    BOOST_CHECK(Accept(tx, dummy, view, true, ACTIVATION, reason));
+    // A pinned batch created before activation is not tracked.
+    CMutableTransaction early;
+    early.vin.emplace_back(COutPoint(uint256S("0a"), 0));
+    early.vout.emplace_back(0, Protected("PIN", COIN, program, 2));
+    early.vout.emplace_back(1, Native(program, 2));
+    BOOST_CHECK(Accept(early, Funding(), view, true, ACTIVATION - 1, reason));
     BOOST_CHECK(view.states.empty());
 }
 
-BOOST_AUTO_TEST_CASE(cache_undo_restores_the_previous_counts)
+BOOST_AUTO_TEST_CASE(cache_undo_restores_the_previous_batch)
 {
     CAnchorBindCache base(static_cast<CAnchorBindDB*>(nullptr));
-    const uint256 program = Program(7);
-    const CAnchorBindKey key(2, program);
-
-    CMutableTransaction create;
-    create.vin.emplace_back(COutPoint(uint256S("0e"), 0));
-    create.vout.emplace_back(0, Protected("BIND!", OWNER_ASSET_AMOUNT, program, 2));
-    create.vout.emplace_back(COIN, Native(program, 2));
-    std::vector<Coin> dummy(1, SpentCoin(CScript() << OP_TRUE, 50 * COIN, ACTIVATION));
+    const uint256 program = Program(6);
     std::string reason;
+    CMutableTransaction create;
+    create.vin.emplace_back(COutPoint(uint256S("0b"), 0));
+    create.vout.emplace_back(0, Protected("PIN!", OWNER_ASSET_AMOUNT, program, 2));
+    create.vout.emplace_back(1, Native(program, 2));
+    const CAnchorBindKey key(CTransaction(create).GetHash(), 2, program);
     {
         CAnchorBindCache layer(&base);
-        BOOST_REQUIRE(ApplyPQAnchorBind(CTransaction(create), dummy, layer, ACTIVATION, ACTIVATION, reason));
+        BOOST_REQUIRE(ApplyPQAnchorBind(CTransaction(create), Funding(), layer, ACTIVATION, ACTIVATION, reason));
         CAnchorBindBlockUndo undo;
         BOOST_CHECK(layer.BuildUndo(undo));
         BOOST_CHECK_EQUAL(undo.vPrograms.size(), 1u);
         BOOST_CHECK(!undo.vPrograms[0].fExisted);
         BOOST_CHECK(layer.Flush());
     }
-    CAnchorBindState bound;
-    BOOST_CHECK(base.Get(key, bound));
-    BOOST_CHECK(bound.IsBound());
+    CAnchorBindState batch;
+    BOOST_REQUIRE(base.Get(key, batch));
+    BOOST_CHECK(batch.IsBound());
 
     CMutableTransaction drop;
-    drop.vin.emplace_back(COutPoint(uint256S("0f"), 0));
-    drop.vin.emplace_back(COutPoint(uint256S("10"), 1));
+    drop.vin.emplace_back(COutPoint(key.txid, 1));
+    drop.vin.emplace_back(COutPoint(key.txid, 0));
     drop.vout.emplace_back(COIN, CScript() << OP_TRUE);
     std::vector<Coin> spent;
-    spent.push_back(SpentCoin(Protected("BIND!", OWNER_ASSET_AMOUNT, program, 2), 0, ACTIVATION));
-    spent.push_back(SpentCoin(Native(program, 2), COIN, ACTIVATION));
+    spent.push_back(SpentCoin(Native(program, 2), 1, ACTIVATION));
+    spent.push_back(SpentCoin(Protected("PIN!", OWNER_ASSET_AMOUNT, program, 2), 0, ACTIVATION));
     CAnchorBindBlockUndo undo;
     {
         CAnchorBindCache layer(&base);
@@ -296,14 +299,13 @@ BOOST_AUTO_TEST_CASE(cache_undo_restores_the_previous_counts)
         BOOST_CHECK(layer.BuildUndo(undo));
         BOOST_CHECK(layer.Flush());
     }
-    BOOST_CHECK(!base.Get(key, bound));
+    BOOST_CHECK(!base.Get(key, batch));
     BOOST_REQUIRE_EQUAL(undo.vPrograms.size(), 1u);
     BOOST_CHECK(undo.vPrograms[0].fExisted);
     base.Set(undo.vPrograms[0].key, undo.vPrograms[0].state);
-    BOOST_CHECK(base.Get(key, bound));
-    BOOST_CHECK(bound.IsBound());
-    BOOST_CHECK_EQUAL(bound.nAnchors, 1u);
-    BOOST_CHECK_EQUAL(bound.nAssets, 1u);
+    BOOST_REQUIRE(base.Get(key, batch));
+    BOOST_CHECK_EQUAL(batch.nPin, 1u);
+    BOOST_CHECK(batch.vLinked == std::vector<uint32_t>({0}));
 }
 
 BOOST_AUTO_TEST_SUITE_END()

@@ -25,6 +25,7 @@ Every probe is logged, and the table is printed at the end.
 import configparser
 from decimal import Decimal
 import hashlib
+from test_framework.ripemd160 import ripemd160 as _ripemd160
 import os
 import re
 
@@ -60,7 +61,7 @@ def push(data):
 
 
 def hash160(data):
-    return hashlib.new('ripemd160', hashlib.sha256(data).digest()).digest()
+    return _ripemd160(hashlib.sha256(data).digest())
 
 
 def base58check(payload):

@@ -9,6 +9,7 @@
 #include "policy/policy.h"
 
 #include "consensus/authchain.h"
+#include "consensus/pqanchorbind.h"
 #include "consensus/validation.h"
 #include "validation.h"
 #include "coins.h"
@@ -65,6 +66,31 @@ bool IsDust(const CTxOut& txout, const CFeeRate& dustRelayFeeIn)
         return false;
     else
         return (txout.nValue < GetDustThreshold(txout, dustRelayFeeIn));
+}
+
+std::set<uint32_t> GetPQPinOutputIndexes(const std::vector<CTxOut>& vout)
+{
+    std::set<std::pair<unsigned char, uint256>> holders;
+    for (const CTxOut& out : vout) {
+        unsigned char version = 0;
+        uint256 program;
+        if (GetPQAssetHolderProgram(out.scriptPubKey, version, program))
+            holders.insert(std::make_pair(version, program));
+    }
+    std::set<uint32_t> pins;
+    if (holders.empty())
+        return pins;
+    std::set<std::pair<unsigned char, uint256>> seen;
+    for (size_t n = 0; n < vout.size(); ++n) {
+        unsigned char version = 0;
+        uint256 program;
+        if (!GetPQNativeProgram(vout[n].scriptPubKey, version, program))
+            continue;
+        const auto key = std::make_pair(version, program);
+        if (seen.insert(key).second && holders.count(key))
+            pins.insert(static_cast<uint32_t>(n));
+    }
+    return pins;
 }
 
 // RIP-25 witness programs governed by bit 12: v2 (PQ key) and v3 (PQ script hash).
@@ -210,7 +236,10 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
     unsigned int nDataOut = 0;
     unsigned int nAssetDataOut = 0;
     txnouttype whichType;
-    for (const CTxOut& txout : tx.vout) {
+    // A post-quantum pin may hold any amount from 1 sat.
+    const std::set<uint32_t> pqPins = AreAssetAuthDeployed() ? GetPQPinOutputIndexes(tx.vout) : std::set<uint32_t>();
+    for (size_t nOut = 0; nOut < tx.vout.size(); ++nOut) {
+        const CTxOut& txout = tx.vout[nOut];
         if (!::IsStandard(txout.scriptPubKey, whichType, witnessEnabled)) {
             reason = "scriptpubkey";
             return false;
@@ -223,7 +252,7 @@ bool IsStandardTx(const CTransaction& tx, std::string& reason, const bool witnes
         else if ((whichType == TX_MULTISIG) && (!fIsBareMultisigStd)) {
             reason = "bare-multisig";
             return false;
-        } else if (IsDust(txout, ::dustRelayFee)) {
+        } else if (IsDust(txout, ::dustRelayFee) && !(txout.nValue > 0 && pqPins.count(nOut))) {
             reason = "dust";
             return false;
         }

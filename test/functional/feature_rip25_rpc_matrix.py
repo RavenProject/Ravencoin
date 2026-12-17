@@ -21,6 +21,7 @@ bug doesn't hide the cases after it. Assertions state the correct behaviour.
 from collections import OrderedDict
 from decimal import Decimal
 import hashlib
+from test_framework.ripemd160 import ripemd160 as _ripemd160
 
 from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import RavenTestFramework
@@ -29,6 +30,8 @@ from test_framework.util import sync_blocks, sync_mempools
 ARGS = ['-assetindex', '-addressindex', '-txindex', '-spentindex', '-timestampindex',
         '-fallbackfee=0.0001', '-vbparams=pq_assets:0:999999999999']
 IPFS = 'QmcvyefkqQX3PpjpY5L8B2yMd47XrVwAipr6cxUt2zvYU8'
+# The RVN a hand-built transaction pays with each asset it pays to a PQ address (src/consensus/pqanchorbind.h)
+PIN = Decimal('0.00000001')
 
 # Text that only appears when a C++ exception or an assertion reaches the client
 LEAKS = ('basic_string', 'vector::', 'std::', 'bad_alloc', 'bad_cast', 'Assertion',
@@ -47,7 +50,7 @@ def sha256d(data):
 
 
 def hash160(data):
-    return hashlib.new('ripemd160', hashlib.sha256(data).digest()).digest()
+    return _ripemd160(hashlib.sha256(data).digest())
 
 
 def b58check(version, payload):
@@ -59,6 +62,14 @@ def b58check(version, payload):
         number, rem = divmod(number, 58)
         text = B58[rem] + text
     return '1' * (len(raw) - len(raw.lstrip(b'\0'))) + text
+
+
+def offline_p2ah(sample, required, names):
+    """(address, preimage hex) of a P2AH over the owner names, on sample's network."""
+    data = bytes([required, len(names)])
+    for name in names:
+        data += bytes([len(name)]) + name.encode()
+    return bech_encode(sample.rsplit('1', 1)[0], 4, hashlib.sha256(data).digest()), data.hex()
 
 
 def b58payload(address):
@@ -297,6 +308,19 @@ class RIP25RPCMatrixTest(RavenTestFramework):
             self.expect('OWNER-TOKEN-MOVED', False, 'after %s the MTX owner token is held by %s, not %s'
                         % (getattr(self, 'last_probe', 'setup'), holders, self.AK))
 
+    def live_pins(self, node, address):
+        """The coins at a PQ address a lone spend of which is refused as a pin whose batch is unspent."""
+        found = []
+        for coin in node.listunspent(1, 9999999, [address]):
+            raw = node.createrawtransaction([{'txid': coin['txid'], 'vout': coin['vout']}],
+                                            {node.getnewaddress(): max(coin['amount'] - Decimal('0.2'),
+                                                                       (coin['amount'] / 2).quantize(Decimal('0.00000001')))})
+            signed = node.signrawtransaction(raw)
+            outcome = node.testmempoolaccept([signed['hex']])[0]
+            if not outcome['allowed'] and 'bad-pq-pin-spend' in outcome['reject-reason']:
+                found.append((coin['txid'], coin['vout']))
+        return found
+
     def fresh_name(self, prefix):
         self.name_counter += 1
         return '%s%d' % (prefix, self.name_counter)
@@ -377,12 +401,17 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         self.script_info = script
         self.S, self.DS = script['address'], script['asset_destination']
         self.AS = self.DS.split('|')[0]
-        n0.sendmany('', {self.K: 50, self.S: 50, self.L: 50})
-        self.mine()
+        # The wallet's issue pins MTX and MTX! at the key, so MTX! is a PQ-anchored
+        # owner that can sign for a P2AH. The RVN sent afterwards is ordinary: it
+        # signs the holders' moves.
         n0.issue('MTX', 100000, self.DK)
         self.mine()
+        n0.sendmany('', {self.K: 50, self.S: 50, self.L: 50})
+        self.mine()
         self.P = n0.addassetauthaddress(1, ['MTX!'], 'lab')['address']
-        self.PF = n1.createassetauthaddress(1, ['NOBODYHOLDS!'])['address']
+        # A P2AH nobody here knows. The wallets refuse to build one over an owner
+        # that doesn't trace back, so it is computed from its preimage.
+        self.PF = offline_p2ah(self.P, 1, ['NOBODYHOLDS!'])[0]
         self.PEER_KEY = n1.getnewpqaddress()
         n0.sendtoaddress(self.P, 40)
         self.mine()
@@ -690,8 +719,12 @@ class RIP25RPCMatrixTest(RavenTestFramework):
                     **from_address('es'))
 
         native_change = Err(-8, 'RVN change address must be a valid address')
+        # The signer the wallet takes from the holder (ordinary RVN, else a pin with its batch)
+        # goes back to the holder, after the holder's new pin, whatever RVN change address is
+        # given; only the fee change goes to that address.
+        anchored = Ok(bug='EXPLICIT-CHANGE-ANCHOR')
         self.matrix('transfer rvn change', lambda a: n0.transfer('MTX', 1, self.DK, '', 0, a), settle=True,
-                    legacy=Ok(), pq=Ok(), script=Ok(), p2ah=Ok(),
+                    legacy=anchored, pq=anchored, script=anchored, p2ah=anchored,
                     id=Refused('ASSETID-BURN', 'change to an assetID has no private key'),
                     desc=native_change, bad=native_change, forms={'empty': Ok()})
         change = Err(-5, 'Active PQ asset change requires')
@@ -701,8 +734,10 @@ class RIP25RPCMatrixTest(RavenTestFramework):
 
         issue = Err(-5, 'Active PQ asset issuance requires')
         self.matrix('issue to', lambda a: n0.issue(self.fresh_name('ITO'), 1, a), settle=True,
-                    legacy=issue, pq=issue, script=issue, id=issue, bad=invalid, p2ah=Ok(), desc=Ok(),
-                    forms={'empty': Ok(), 'up_p2ah': issue})
+                    # The wallet must keep the issue outputs last when it adds the preimage carrier
+                    legacy=issue, pq=issue, script=issue, id=issue, bad=invalid, p2ah=Ok(bug='ISSUE-P2AH-CARRIER-ORDER'), desc=Ok(),
+                    # Its owner token would land in a P2AH whose chain can't be traced
+                    forms={'empty': Ok(), 'up_p2ah': issue, 'p2ah_foreign': Err(-4, 'would lock it permanently')})
         issue_change = Err(-5, 'Invalid Change Address')
         self.matrix('issue change', lambda a: n0.issue(self.fresh_name('ICH'), 1, self.DK, a), settle=True,
                     legacy=Ok(), pq=Ok(), script=Ok(), p2ah=Ok(),
@@ -715,7 +750,7 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         # A change address that doesn't decode must not be ignored in silence
         bad_change = Refused('REISSUE-CHANGE-UNCHECKED', 'a malformed change address was silently dropped')
         self.matrix('reissue change', lambda a: n0.reissue('MTX', 1, self.DK, a), settle=True,
-                    legacy=Ok(), pq=Ok(), script=Ok(), p2ah=Ok(),
+                    legacy=anchored, pq=anchored, script=anchored, p2ah=anchored,
                     id=Refused('ASSETID-BURN', 'change to an assetID has no private key'),
                     desc=bad_change, bad=bad_change, forms={'empty': Ok()})
 
@@ -729,8 +764,11 @@ class RIP25RPCMatrixTest(RavenTestFramework):
                     legacy=not_p2ah, pq=not_p2ah, script=not_p2ah, id=not_p2ah, desc=not_p2ah, bad=not_p2ah, p2ah=Ok(),
                     forms={'p2ah_foreign': Err(-4, 'Preimage not found in wallet')})
         invalid = Err(-5, 'Invalid Raven address')
+        # Paying RVN to the PQ holder whose owner token signs: the payment comes on top of
+        # the signer returned to it, and no pin is spent with part of its batch left.
+        fold = Ok(bug='SPENDASSETAUTH-ANCHOR-FOLD')
         self.matrix('spendassetauth rvn output', lambda a: n0.spendassetauth(self.P, {a: Decimal('0.01')}), settle=True,
-                    legacy=Ok(), pq=Ok(), script=Ok(), p2ah=Ok(), desc=Ok(),
+                    legacy=Ok(), pq=fold, script=Ok(), p2ah=Ok(), desc=fold,
                     id=Refused('ASSETID-BURN', 'an assetID has no private key: the RVN would be gone'), bad=invalid)
         change = Err(-8, 'Invalid change address (need a P2AH or protected asset destination)')
         self.matrix('spendassetauth change', lambda a: n0.spendassetauth(self.P, {self.PEER_KEY: Decimal('0.01')}, None, a), settle=True,
@@ -763,7 +801,7 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         self.check('getassetauthinfo[foreign address]', Ok(lambda r: r['known'] is False), n0.getassetauthinfo, self.PF)
         self.check('getassetauthinfo[odd hex]', Err(-5, 'Invalid address or hex preimage'), n0.getassetauthinfo, 'abc')
         for label, args, expectation in (
-                ('preimage is another P2AH', (self.P, {self.L: 1}, n0.getassetauthinfo(n0.addassetauthaddress(2, ['MTX!', 'ROOTB!'])['address'])['preimage']),
+                ('preimage is another P2AH', (self.P, {self.L: 1}, offline_p2ah(self.P, 2, ['MTX!', 'ROOTB!'])[1]),
                  Err(-8, 'does not hash to the P2AH address')),
                 ('preimage is not hex', (self.P, {self.L: 1}, 'zz'), Err(-8, 'preimage must be hexadecimal')),
                 ('preimage is odd hex', (self.P, {self.L: 1}, 'abc'), Err(-8, 'preimage must be hexadecimal')),
@@ -783,18 +821,44 @@ class RIP25RPCMatrixTest(RavenTestFramework):
                    Ok(lambda r: not r['valid'] and 'not found' in r['inputs'][0]['error']),
                    n0.verifyassetauth, n0.createrawtransaction([self.spare], {self.L: 1}))
 
-        # The reason a spend fails is the missing anchor, not missing authority
+        # A vault's signatory has to trace back to an owner token placed at a PQ
+        # address with its pin. The wallet's issue pins the token itself. A
+        # hand-built move of the token without RVN to its new holder is refused as
+        # a missing pin, so the token can't be stranded unpinned; with the pin it
+        # goes through and still traces. A deposit never pins anything, and doesn't
+        # need to.
         self.settle()
         name = self.fresh_name('NOANCH')
         holder = n0.getnewpqassetaddress()
         n0.issue(name, 1, holder)
         self.mine()
+        for label, rpc in (('createassetauthaddress', n0.createassetauthaddress), ('addassetauthaddress', n0.addassetauthaddress)):
+            self.check('%s[owner token issued by the wallet: pinned]' % label, Ok(), rpc, 1, [name + '!'])
+        bare = n0.getnewpqassetaddress()
+        deposit = n0.sendtoaddress(holder.split('|')[1], 1)
+        self.mine()
+        coin = next(c for c in n0.listunspent(1, 9999999, [holder.split('|')[1]]) if c['txid'] == deposit)
+        token = n0.listmyassets(name + '!', True)[name + '!']['outpoints'][0]
+        inputs = [{'txid': token['txid'], 'vout': token['vout']}, {'txid': coin['txid'], 'vout': coin['vout']}]
+        outputs = {bare: {'transfer': {name + '!': 1}}, n0.getnewaddress(): coin['amount'] - Decimal('0.2')}
+        unpinned = n0.signrawtransaction(n0.createrawtransaction(inputs, outputs))['hex']
+        result = self.accepted(unpinned)
+        self.expect('PIN-MISSING', not result['allowed'] and 'bad-pq-pin-missing' in result['reject-reason'],
+                    'an owner token moved to a PQ holder without its pin: %s' % result)
+        outputs[bare.split('|')[1]] = PIN
+        n0.sendrawtransaction(n0.signrawtransaction(n0.createrawtransaction(inputs, outputs))['hex'])
+        self.mine()
+        for label, rpc in (('createassetauthaddress', n0.createassetauthaddress), ('addassetauthaddress', n0.addassetauthaddress)):
+            self.check('%s[owner token moved by hand with its pin]' % label, Ok(), rpc, 1, [name + '!'])
+        # An owner token that never existed has no chain to trace: the refusal is clean
+        for label, rpc in (('createassetauthaddress', n0.createassetauthaddress), ('addassetauthaddress', n0.addassetauthaddress)):
+            self.check('%s[owner nobody holds]' % label, Err(-8, 'does not trace back to a PQ-anchored owner'),
+                       rpc, 1, [self.fresh_name('NOBODY') + '!'])
+        name = self.fresh_name('ANCH')
+        n0.issue(name, 1, n0.getnewpqassetaddress())
+        self.mine()
         address = n0.addassetauthaddress(1, [name + '!'])['address']
         n0.sendtoaddress(address, 5)
-        self.mine()
-        self.check('spendassetauth[owner token held, anchor not funded]', Err(-4, 'anchor', bug='ANCHOR-ERROR-MESSAGE'),
-                   n0.spendassetauth, address, {self.L: 1})
-        n0.sendtoaddress(holder.split('|')[1], 5)
         self.mine()
         self.check('spendassetauth[same, anchor funded: control]', Ok(lambda r: r['owner_assets_moved'] == [name + '!']),
                    n0.spendassetauth, address, {self.L: 1})
@@ -1105,6 +1169,8 @@ class RIP25RPCMatrixTest(RavenTestFramework):
 
         # A protected asset input: an anchor is the caller's to add (documented in
         # createrawtransaction). Without one the node must refuse with the reason.
+        # The pin of the asset paid to DK is not: createrawtransaction adds none,
+        # fundrawtransaction adds it.
         self.settle()
         txid = n0.transfer('MTX', 100, self.DS)[0]
         self.mine()
@@ -1124,8 +1190,16 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         self.mine()
         anchor = self.coin(txid, self.S)
         anchor_input = {'txid': txid, 'vout': anchor['vout']}
+        # Signed as created, with no pin for DK, it is refused for that
+        unpinned = n0.createrawtransaction([asset, anchor_input], {self.DK: {'transfer': {'MTX': 100}}, self.S: Decimal('4.9')})
+        result = self.accepted(n0.signrawtransaction(unpinned)['hex'])
+        self.expect('FUND', not result['allowed'] and 'bad-pq-pin-missing' in result['reject-reason'],
+                    'asset paid to a PQ holder without its pin: %s' % result)
         raw = n0.createrawtransaction([asset, anchor_input], {self.DK: {'transfer': {'MTX': 100}}, self.S: Decimal('5')})
         funded = n0.fundrawtransaction(raw)
+        self.expect('FUND', any(self.K in o['scriptPubKey'].get('addresses', []) and 'asset' not in o['scriptPubKey']
+                                for o in n0.decoderawtransaction(funded['hex'])['vout']),
+                    'fundrawtransaction added no pin for the asset paid to DK')
         signed = n0.signrawtransaction(funded['hex'])
         self.expect('FUND', signed['complete'] and self.accepted(signed['hex'])['allowed'],
                     'asset input with an anchor: %s' % self.accepted(signed['hex']))
@@ -1262,9 +1336,11 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         holder = n0.getnewpqassetaddress()
         n0.issue(name, 1, holder)
         self.mine()
+        # Anchor the owner first: a P2AH is only built over a PQ-anchored owner
+        n0.sendtoaddress(holder.split('|')[1], 5)
+        self.mine()
         p2ah = n0.addassetauthaddress(1, [name + '!'])['address']
         txid = n0.sendtoaddress(p2ah, 3)
-        n0.sendtoaddress(holder.split('|')[1], 5)
         self.mine()
         coin = self.coin(txid, p2ah)
         n0.lockunspent(False, lockable(coin))
@@ -1344,14 +1420,19 @@ class RIP25RPCMatrixTest(RavenTestFramework):
                         'self-referencing P2AH spend: expected the consensus refusal, got %s' % result)
             self.check('spendassetauth[token locked in its own P2AH]', Err(-4, 'cannot authorize'),
                        n0.spendassetauth, p2ah, {self.L: 1})
-        # Issuing straight into it is the same trap
+        # Issuing straight into it is the same trap. The wallets won't build a P2AH
+        # over an owner that isn't issued yet (it can't trace back), so the address
+        # is computed from its preimage; issuing into it is still refused.
         name = self.fresh_name('CYCLI')
-        p2ah = n0.addassetauthaddress(1, [name + '!'])['address']
+        self.check('addassetauthaddress[over its own not yet issued owner]',
+                   Err(-8, 'does not trace back to a PQ-anchored owner', bug='OWNER-LOCKED-IN-OWN-P2AH'),
+                   n0.addassetauthaddress, 1, [name + '!'])
+        p2ah = offline_p2ah(self.P, 1, [name + '!'])[0]
         self.settle()
         self.check('issue[into the P2AH its own new owner token authorizes]',
                    Refused('OWNER-LOCKED-IN-OWN-P2AH', 'issue sends the owner token there too, which locks both'),
                    n0.issue, name, 1, p2ah)
-        self.check('issue[into its own P2AH: the reason]', Err(-4, 'lock it permanently', bug='OWNER-LOCKED-IN-OWN-P2AH'), n0.issue, name, 1, p2ah)
+        self.check('issue[into its own P2AH: the reason]', Err(-4, 'authorization chain', bug='OWNER-LOCKED-IN-OWN-P2AH'), n0.issue, name, 1, p2ah)
         self.settle()
         # Controls: the same token into a P2AH naming a different owner asset is a chain, and is fine
         name = self.fresh_name('CYCLC')
@@ -1374,27 +1455,28 @@ class RIP25RPCMatrixTest(RavenTestFramework):
         self.settle()
 
         # 3. A P2AH over an asset nobody has issued can be spent by whoever issues it first.
-        # The address is still created, for testing address rules, and it warns.
+        # After activation an unissued owner can't trace back to a PQ anchor, so the
+        # wallets refuse to build such an address. Coins can still be sent to it
+        # (its address is computed here from the preimage), and they go to whoever
+        # issues and anchors the owner first.
         name = self.fresh_name('UNISSUED')
-        victim = n0.createassetauthaddress(1, [name + '!'])
+        unissued = Err(-8, 'does not trace back to a PQ-anchored owner', bug='UNISSUED-ROOT')
+        self.check('createassetauthaddress[unissued owner]', unissued, n0.createassetauthaddress, 1, [name + '!'])
+        self.check('addassetauthaddress[unissued owner with an anchored one]', unissued,
+                   n1.addassetauthaddress, 2, [name + '!', 'MTX!'])
+        victim = {'address': offline_p2ah(self.P, 1, [name + '!'])[0]}
         data = n0.getassetdata(name)
         self.expect('DECODE', data is None, 'test bug: %s exists' % name)
-        def warned(result, names):
-            warnings = result.get('warnings', [])
-            return len(warnings) == len(names) and all(n in w and 'Anyone who issues' in w for n, w in zip(names, warnings))
-        self.expect('UNISSUED-ROOT', warned(victim, [name + '!']),
-                    'createassetauthaddress over the unissued %s: %s' % (name, victim.get('warnings')))
-        added = n1.addassetauthaddress(2, [name + '!', 'MTX!'])
-        self.expect('UNISSUED-ROOT', warned(added, [name + '!']),
-                    'addassetauthaddress names only the unissued owner: %s' % added.get('warnings'))
         for label, result in (('createassetauthaddress', n0.createassetauthaddress(1, ['MTX!'])), ('addassetauthaddress', n0.addassetauthaddress(1, ['MTX!']))):
             self.expect('UNISSUED-ROOT', 'warnings' not in result, '%s over an issued asset warns: %s' % (label, result.get('warnings')))
         n0.sendtoaddress(victim['address'], 7)
         self.mine()
         attacker_holder = n1.getnewpqassetaddress()
         n1.issue(name, 1, attacker_holder)
+        self.sync()
         self.mine()
         n1.sendtoaddress(attacker_holder.split('|')[1], 3)
+        self.sync()
         self.mine()
         n1.addassetauthaddress(1, [name + '!'])
         n1.importaddress(victim['address'], 'x', True)
@@ -1419,7 +1501,26 @@ class RIP25RPCMatrixTest(RavenTestFramework):
                    n0.sendmany, '', {self.K: 1, self.K.upper(): 1})
 
         # 6. A key a wallet can spend through sendfromaddress keeps its change. A P2AH can't.
-        for label, address in (('PQ key', self.K), ('PQ script', self.S)):
+        # K and S hold protected assets, each batch of which came with a pin.
+        # sendfromaddress may spend their ordinary RVN, never a live pin, and a refusal
+        # must not leave a transaction in the wallet. PQ addresses without assets behave as before.
+        for label, address in (('pinned PQ key', self.K), ('pinned PQ script', self.S)):
+            before = sorted((c['txid'], c['vout']) for c in n0.listunspent(1, 9999999, [address]))
+            pins = self.live_pins(n0, address)
+            self.expect('SENDFROM-PIN', len(pins) >= 1,
+                        'a %s holding assets should have a live pin: %s' % (label, pins))
+            outcome = self.invoke(n0.sendfromaddress, address, self.L, Decimal('1'))
+            after = sorted((c['txid'], c['vout']) for c in n0.listunspent(0, 9999999, [address]))
+            if outcome[0]:
+                self.expect('SENDFROM-PIN', all(n0.gettxout(t, v, True) is not None for t, v in pins),
+                            'sendfromaddress from a %s spent a pin: %s' % (label, outcome[1]))
+            else:
+                self.expect('SENDFROM-PIN', set(before) <= set(after),
+                            'refused sendfromaddress from a %s still marked coins spent: %s -> %s (%s)' %
+                            (label, before, after, outcome[1:]))
+            self.mine()
+        free_script = n0.addpqmultisigaddress(1, [n0.getnewpqaddress()])['address']
+        for label, address in (('PQ key', n0.getnewpqaddress()), ('PQ script', free_script)):
             n0.sendtoaddress(address, 9)
             self.mine()
             txid = self.check('sendfromaddress[from %s]' % label, Ok(), n0.sendfromaddress, address, self.L, Decimal('1'))
@@ -1708,8 +1809,10 @@ class RIP25RPCMatrixTest(RavenTestFramework):
             help_text = n0.help(rpc)
             self.expect('HELP-STALE', 'descriptor' in help_text or 'protected' in help_text or 'PQ' in help_text,
                         'help %s does not say a destination must be protected after activation' % rpc)
-        self.expect('HELP-STALE', 'anchor' in n0.help('fundrawtransaction'),
-                    'help fundrawtransaction does not say it adds no anchor for a protected asset input')
+        fund_help = n0.help('fundrawtransaction')
+        self.expect('HELP-STALE', 'adds no signer' in fund_help and 'pin' in fund_help,
+                    'help fundrawtransaction does not say it adds no signer for a protected asset input, '
+                    'and a pin for each PQ address paid an asset')
         forbids('getaddressbalance', 'base58check encoded')
         for rpc in ('getrawtransaction', 'decoderawtransaction', 'decodescript', 'gettxout'):
             wants(rpc, 'holder_id')

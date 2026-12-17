@@ -69,6 +69,19 @@ static const CAmount DEFAULT_FALLBACK_FEE = 1025000;
 static const CAmount DEFAULT_DISCARD_FEE = 25000;
 //! -mintxfee default
 static const CAmount DEFAULT_TRANSACTION_MINFEE = 1000000;
+//! RVN paid as the pin to each post-quantum address a wallet transaction pays an asset to (-pqpinamount)
+static const CAmount DEFAULT_PQ_PIN_AMOUNT = 1;
+
+/** The -pqpinamount setting: RVN paid as each pin, at least 1 sat. */
+CAmount GetPQPinAmount();
+/** Whether the next block enforces post-quantum pins. Needs cs_main. */
+bool ArePQPinsEnforced();
+/** Whether this exact output is a confirmed pin that still holds batch assets. Needs cs_main. */
+bool IsBoundPQAnchor(const CScript& script, const COutPoint& outpoint);
+/** Whether output n of this unconfirmed transaction will be a pin once it confirms. */
+bool IsPendingPQPin(const CTransaction& tx, unsigned int n);
+/** Append a pin for every post-quantum address the outputs pay an asset to without paying it RVN. Returns the RVN added. Needs cs_main. */
+CAmount AppendMissingPQPinOutputs(std::vector<CTxOut>& vout);
 //! minimum recommended increment for BIP 125 replacement txs
 static const CAmount WALLET_INCREMENTAL_RELAY_FEE = 5000;
 //! target minimum change amount
@@ -1015,6 +1028,18 @@ public:
     //! True if dest is Hash160 of a PQ key, PQ script or P2AH this wallet knows: a holder
     //! ID that looks like a P2PKH address, has no private key, and burns any RVN paid to it.
     bool IsOwnAssetID(const CTxDestination& dest) const;
+    //! If output n of wtx is a post-quantum pin (confirmed and still bound, or
+    //! unconfirmed and about to be one), the wallet's unspent asset outputs of its
+    //! batch: spending the pin needs all of them. Needs cs_main and cs_wallet.
+    bool GetPQPinRemainingBatch(const CWalletTx& wtx, unsigned int n, std::vector<COutPoint>& batch) const;
+    //! Choose the native input that signs for asset inputs held by a post-quantum
+    //! address (version, program): ordinary RVN there (fReturn: give it back in
+    //! full), else a pin whose batch is already among assetInputs, else a pin
+    //! plus vBatchToMove, the rest of its batch. Needs cs_main and cs_wallet.
+    bool ChoosePQSigner(const std::vector<COutput>& vCoins, unsigned char nVersion, const uint256& program,
+                        const std::set<COutPoint>& assetInputs, const std::set<COutPoint>& excluded,
+                        const CCoinControl* coinControl, const COutput*& signer, bool& fReturn,
+                        std::vector<COutPoint>& vBatchToMove) const;
     //! Fails if these outputs would put an owner token at a P2AH that names that token,
     //! at a P2AH whose authorization chain does not reach a PQ-anchored owner, or would
     //! pay RVN to an own asset ID.

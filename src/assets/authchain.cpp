@@ -8,10 +8,15 @@
 
 #include <vector>
 
-static const char AUTH_CHAIN_OWNER = 'O';
+// Owner places gained the pinned flag in 5.0.1. New prefixes make records from
+// an earlier 5.0.1 development build look empty, so startup rebuilds them.
+static const char AUTH_CHAIN_OWNER = 'o';
 static const char AUTH_CHAIN_PREIMAGE = 'P';
-static const char AUTH_CHAIN_UNDO = 'U';
-static const char AUTH_CHAIN_BEST = 'T';
+static const char AUTH_CHAIN_UNDO = 'u';
+static const char AUTH_CHAIN_BEST = 't';
+static const char AUTH_CHAIN_LEGACY_OWNER = 'O';
+static const char AUTH_CHAIN_LEGACY_UNDO = 'U';
+static const char AUTH_CHAIN_LEGACY_BEST = 'T';
 
 CAuthChainDB* pauthchaindb = nullptr;
 CAuthChainCache* pauthchaincache = nullptr;
@@ -118,7 +123,8 @@ bool CAuthChainDB::Wipe()
     cursor->SeekToFirst();
     while (cursor->Valid()) {
         std::pair<char, std::string> ownerKey;
-        if (cursor->GetKey(ownerKey) && ownerKey.first == AUTH_CHAIN_OWNER) {
+        if (cursor->GetKey(ownerKey) &&
+            (ownerKey.first == AUTH_CHAIN_OWNER || ownerKey.first == AUTH_CHAIN_LEGACY_OWNER)) {
             owners.push_back(ownerKey);
             cursor->Next();
             continue;
@@ -126,7 +132,8 @@ bool CAuthChainDB::Wipe()
         std::pair<char, uint256> blockKey;
         if (cursor->GetKey(blockKey) &&
             (blockKey.first == AUTH_CHAIN_PREIMAGE || blockKey.first == AUTH_CHAIN_UNDO ||
-             blockKey.first == AUTH_CHAIN_BEST))
+             blockKey.first == AUTH_CHAIN_BEST || blockKey.first == AUTH_CHAIN_LEGACY_UNDO ||
+             blockKey.first == AUTH_CHAIN_LEGACY_BEST))
             blocks.push_back(blockKey);
         cursor->Next();
     }

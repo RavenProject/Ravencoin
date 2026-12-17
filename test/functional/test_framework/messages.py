@@ -24,6 +24,7 @@ by tests, compromising their intended effect.
 from codecs import encode
 import copy
 import hashlib
+from .ripemd160 import ripemd160 as _ripemd160
 from io import BytesIO
 import random
 import socket
@@ -59,7 +60,7 @@ def sha256(s):
 
 
 def ripemd160(s):
-    return hashlib.new('ripemd160', s).digest()
+    return _ripemd160(s)
 
 
 def hash256(s):

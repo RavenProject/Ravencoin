@@ -151,6 +151,12 @@ struct MineableChainHelper
         return held;
     }
 
+    /** RVN paid to the PQ script holder. In a transaction that pays it assets, the first one is their pin. */
+    CScript HolderNative() const
+    {
+        return CScript() << OP_3 << ToByteVector(holderProgram);
+    }
+
     CScript HeldTransfer(const std::string& name, CAmount amount) const
     {
         CScript legacy = miner;
@@ -170,7 +176,7 @@ struct MineableChainHelper
         AppendCoinbaseInput(tx);
         CNewAsset asset(rootName, qty, 0, 1, 0, "");
         tx.vout.emplace_back(GetIssueAssetBurnAmount(), IssueBurnScript());
-        tx.vout.emplace_back(50 * COIN, miner);
+        tx.vout.emplace_back(50 * COIN, HolderNative()); // change at the holder pins its assets
         // Owner token must be the output immediately before the issue output.
         CScript ownerScript = miner;
         asset.ConstructOwnerTransaction(ownerScript);
@@ -202,7 +208,7 @@ struct MineableChainHelper
         AppendCoinbaseInput(tx);
         const CAmount burn = CalculateMineableIssuanceCost(issue);
         tx.vout.emplace_back(burn, IssueBurnScript());
-        tx.vout.emplace_back(50 * COIN, miner);
+        tx.vout.emplace_back(50 * COIN, HolderNative()); // change at the holder pins its assets
         tx.vout.emplace_back(0, HeldTransfer(issue.strRootAsset + OWNER_TAG, OWNER_ASSET_AMOUNT));
         CScript mineScript = issue.nFundAmt > 0 ? FundPrefix(issue.strRootAsset) : HolderPrefix();
         issue.ConstructTransaction(mineScript);
@@ -261,7 +267,7 @@ struct MineableChainHelper
         AppendCoinbaseInput(tx);
         tx.vout.emplace_back(CalculateMineableExtensionCost(schedule, reissue.nAddQty), IssueBurnScript());
         tx.vout.emplace_back(0, HeldTransfer(schedule.strRootAsset + OWNER_TAG, OWNER_ASSET_AMOUNT));
-        tx.vout.emplace_back(50 * COIN, miner);
+        tx.vout.emplace_back(50 * COIN, HolderNative()); // change at the holder pins its assets
         CScript reissueScript = schedule.nFundAmt > 0 ? FundPrefix(schedule.strRootAsset) : HolderPrefix();
         reissue.ConstructTransaction(reissueScript);
         tx.vout.emplace_back(0, reissueScript);
@@ -312,6 +318,7 @@ struct MineableChainHelper
         for (const auto& asset : assets)
             AppendClaimOutputs(asset, outputs);
         BOOST_REQUIRE(!outputs.empty());
+        outputs.emplace_back(0, HolderNative()); // the claims' pin; the reward output already holds the whole subsidy
         chain.CreateAndProcessBlockWithCoinbaseOutputs({}, miner, outputs);
     }
 

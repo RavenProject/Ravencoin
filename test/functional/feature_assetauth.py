@@ -11,7 +11,10 @@ owner tokens (admin assets) through the spending transaction.
 
 RIP-25 model: a P2AH is native witness v4 (OP_4 <SHA256(preimage)>) with a
 bech32m address. It needs the PQ asset rules, and its authorization chain must
-end at a protected owner token at a PQ key or PQ script.
+end at a protected owner token placed at a PQ key or PQ script together with
+its pin (RVN paid to the same program in the same transaction; see
+src/consensus/pqanchorbind.h). Hand-built transactions that pay an asset to a
+PQ address add that pin themselves: createrawtransaction does not.
 """
 
 import math
@@ -20,6 +23,7 @@ from test_framework.messages import CTransaction, CTxInWitness, from_hex
 from test_framework.test_framework import RavenTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error, connect_nodes_bi
 
+PIN = 0.00000001
 ACTIVATION_ARGS = ['-assetindex', '-fallbackfee=0.0001',
                    '-vbparams=pq_assets:0:999999999999']
 
@@ -49,17 +53,22 @@ class AssetAuthTest(RavenTestFramework):
         self.sync_all()
 
     def issue_root(self, name, quantity=1000):
-        """Issue an asset whose owner token sits at a PQ key."""
+        """Issue an asset whose owner token sits at a PQ key (the issue pays its
+        pin), and give that key ordinary RVN. Once P2AH and protected assets are
+        active, a P2AH can only be built from owner tokens placed at a PQ
+        program with their pin."""
         holder = self.nodes[0].getnewpqassetaddress()
         self.nodes[0].issue(name, quantity, holder)
+        self.mine()
+        self.nodes[0].sendtoaddress(holder.split('|')[1], 2)
         self.mine()
         self.holders[name] = holder
         self.holders[name + '!'] = holder
         return holder
 
     def fund_anchors(self, *assets):
-        """Fund the anchor of each asset's PQ holder in one transaction, right
-        before use: ordinary sends can spend anchors."""
+        """Give each asset's PQ holder ordinary RVN in one transaction, right
+        before use: the PQ signer for its moves (ordinary sends may spend it)."""
         self.nodes[0].sendmany('', {self.holders[asset].split('|')[1]: 2 for asset in assets})
         self.mine()
 
@@ -85,15 +94,26 @@ class AssetAuthTest(RavenTestFramework):
         return tx.serialize_with_witness().hex()
 
     def anchor_input(self, asset):
-        """A spendable RVN output at the PQ holder of an asset."""
+        """An ordinary RVN output (not a pin) at the PQ holder of an asset.
+        A pin is the RVN output of a transaction that placed assets there;
+        spending it while an asset of its batch stays unspent is
+        bad-pq-pin-spend, so skip any output whose transaction also carries an
+        asset."""
         address = self.holders[asset].split('|')[1]
         unspent = self.nodes[0].listunspent(1, 9999999, [address])
-        assert len(unspent) > 0, "no anchor at %s" % address
-        return unspent[0]
+        for utxo in unspent:
+            tx = self.nodes[0].getrawtransaction(utxo['txid'], 1)
+            if not any('asset' in vout['scriptPubKey'] for vout in tx['vout']):
+                return utxo
+        raise AssertionError("no ordinary RVN output at %s" % address)
 
     def activate_assets_and_assetauth(self):
         self.log.info("Generating RVN and activating assets + assetauth + PQ asset rules...")
         n0 = self.nodes[0]
+        # Before the PQ rules apply the wallet still builds a P2AH from any owner
+        # name. Once they apply it refuses one whose movers don't trace back to a
+        # PQ-anchored owner, so the classical-owner P2AH is built now.
+        self.classic_p2ah = n0.addassetauthaddress(1, ["CLASSICROOT!"])
         # A classical owner token has to be created before the PQ rules are active
         self.mine(861 - n0.getblockcount())
         n0.issue("CLASSICROOT", 1000, n0.getnewaddress())
@@ -273,7 +293,8 @@ class AssetAuthTest(RavenTestFramework):
         outputs = {
             dest: send_amount,
             wrong_dest: {'transfer': {'WRONG!': 1}},
-            n0.getnewaddress(): change_amount,
+            wrong_dest.split('|')[1]: PIN,
+            n0.getnewaddress(): truncate(change_amount - PIN),
         }
         rawtx = n0.createrawtransaction(inputs, outputs)
 
@@ -416,7 +437,8 @@ class AssetAuthTest(RavenTestFramework):
         ]
         outputs = {
             leaf_dest: {'transfer': {'LEAF!': 1}},
-            change: change_amount,
+            leaf_dest.split('|')[1]: PIN,
+            change: truncate(change_amount - PIN),
         }
         rawtx = n0.createrawtransaction(inputs, outputs)
 
@@ -516,7 +538,13 @@ class AssetAuthTest(RavenTestFramework):
         self.log.info("Testing that a classical owner token can't authorize a P2AH...")
         n0, n1 = self.nodes[0], self.nodes[1]
 
-        result = n0.addassetauthaddress(1, ["CLASSICROOT!"])
+        # After activation the wallet won't build a P2AH from a classical owner...
+        assert_raises_rpc_error(-8, "does not trace back to a PQ-anchored owner",
+                                n0.addassetauthaddress, 1, ["CLASSICROOT!"])
+        assert_raises_rpc_error(-8, "does not trace back to a PQ-anchored owner",
+                                n0.createassetauthaddress, 1, ["CLASSICROOT!"])
+        # ...so use the one built before activation
+        result = self.classic_p2ah
         p2ah_addr = result['address']
         n0.sendtoaddress(p2ah_addr, 10)
         self.mine()
@@ -529,11 +557,13 @@ class AssetAuthTest(RavenTestFramework):
         # ...and consensus refuses it when it is moved by hand, into protected form
         utxo = n0.listassetauthutxos(p2ah_addr)[0]
         owner = n0.listmyassets("CLASSICROOT!", True)["CLASSICROOT!"]['outpoints'][0]
+        owner_dest = n0.getnewpqassetaddress()
         rawtx = n0.createrawtransaction(
             [{'txid': utxo['txid'], 'vout': utxo['vout']},
              {'txid': owner['txid'], 'vout': owner['vout']}],
-            {n0.getnewaddress(): truncate(float(utxo['amount']) - 0.1),
-             n0.getnewpqassetaddress(): {'transfer': {'CLASSICROOT!': 1}}})
+            {n0.getnewaddress(): truncate(float(utxo['amount']) - 0.1 - PIN),
+             owner_dest: {'transfer': {'CLASSICROOT!': 1}},
+             owner_dest.split('|')[1]: PIN})
         signed = self.sign_with_preimage(rawtx, utxo, result['preimage'])
         verify = n0.verifyassetauth(signed)
         assert_equal(verify['valid'], False)

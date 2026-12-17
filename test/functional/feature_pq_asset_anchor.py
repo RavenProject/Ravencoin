@@ -3,7 +3,18 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-"""Exercise the dependent RIP-25 asset rule with a real ML-DSA anchor spend."""
+"""Exercise the dependent RIP-25 asset rule with a real ML-DSA anchor spend.
+
+The 5.0.0 rule: spending a protected asset held at a PQ address needs an RVN
+input from that address (it carries the ML-DSA signature). On top of it the
+pin rule (src/consensus/pqanchorbind.h) applies: every transaction paying an
+asset to a PQ address also pays that address RVN (the first such output is the
+pin, bound to that transaction's assets there), and a pin is spent only with
+every remaining asset of its batch. The wallet adds the pins itself; the
+hand-built transactions below add them explicitly. Where a case needs a PQ
+address with no RVN that can sign, the address's RVN coins (pins included)
+are locked.
+"""
 
 import configparser
 from decimal import Decimal
@@ -25,7 +36,26 @@ class PQAssetAnchorTest(RavenTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 1
+        # feature_pq_anchor_bind.py covers the pin rule itself and
+        # feature_pq_pin_wallet.py the wallet's pin handling.
         self.extra_args = [['-assetindex', '-vbparams=pq_assets:0:999999999999']]
+
+    @staticmethod
+    def lock_rvn_at(node, script):
+        """Lock every unspent RVN coin (pins included) at a PQ script; return them."""
+        coins = [{'txid': coin['txid'], 'vout': coin['vout']}
+                 for coin in node.listunspent(0)
+                 if coin['scriptPubKey'] == script.hex()]
+        if coins:
+            assert_equal(node.lockunspent(False, coins), True)
+        return coins
+
+    @staticmethod
+    def classical_coin(node, exclude=()):
+        return next(coin for coin in node.listunspent()
+                    if coin['amount'] > Decimal('2') and
+                    coin['address'].startswith(('m', 'n')) and
+                    (coin['txid'], coin['vout']) not in exclude)
 
     @staticmethod
     def output_index(raw, predicate):
@@ -46,6 +76,11 @@ class PQAssetAnchorTest(RavenTestFramework):
         return classical or pq_only
 
     def run_test(self):
+        self.bugs = []
+        self.run_cases()
+        assert not self.bugs, '; '.join(self.bugs)
+
+    def run_cases(self):
         colliding_anchor = b'\x52\x20' + b'\x00' * 23 + bytes([ASSET_OPCODE]) + b'\x00' * 8
         assert_equal(len(colliding_anchor), 34)
         assert_equal(self.is_asset_script(colliding_anchor), False)
@@ -150,13 +185,15 @@ class PQAssetAnchorTest(RavenTestFramework):
         early_native = next(coin for coin in node.listunspent()
                             if coin['amount'] > Decimal('2'))
         early_descriptor = node.getnewpqassetaddress()
+        early_pq = early_descriptor.split('|')[1]
         early_inputs = [
             {'txid': early_outpoint['txid'], 'vout': early_outpoint['vout']},
             {'txid': early_native['txid'], 'vout': early_native['vout']},
         ]
         early_outputs = {
             early_descriptor: {'transfer': {preactivation_asset: 1}},
-            legacy_address: early_native['amount'] - Decimal('0.01'),
+            early_pq: Decimal('0.00000001'),  # pin
+            legacy_address: early_native['amount'] - Decimal('0.01000001'),
         }
         early_raw = node.createrawtransaction(early_inputs, early_outputs)
         early_signed = node.signrawtransaction(early_raw)
@@ -195,7 +232,8 @@ class PQAssetAnchorTest(RavenTestFramework):
             [{'txid': early_txid, 'vout': early_asset_index},
              {'txid': early_fee_coin['txid'], 'vout': early_fee_coin['vout']}],
             {early_descriptor: {'transfer': {preactivation_asset: 1}},
-             legacy_address: early_fee_coin['amount'] - Decimal('0.01')})
+             early_pq: Decimal('0.00000001'),  # pin
+             legacy_address: early_fee_coin['amount'] - Decimal('0.01000001')})
         historical_spend = node.signrawtransaction(historical_spend)
         assert_equal(historical_spend['complete'], True)
         historical_spend_tx = from_hex(CTransaction(), historical_spend['hex'])
@@ -238,10 +276,16 @@ class PQAssetAnchorTest(RavenTestFramework):
             preactivation_asset]
         assert_equal(protected_early['balance'], 1)
         protected_early_outpoint = protected_early['outpoints'][0]
+        # Classical RVN pays the fee and the pin, but nothing comes from the
+        # holder's PQ address: the 5.0.0 rule refuses it.
+        fee_coin = self.classical_coin(node)
         no_early_anchor = node.createrawtransaction(
             [{'txid': protected_early_outpoint['txid'],
-              'vout': protected_early_outpoint['vout']}],
-            {early_descriptor: {'transfer': {preactivation_asset: 1}}})
+              'vout': protected_early_outpoint['vout']},
+             {'txid': fee_coin['txid'], 'vout': fee_coin['vout']}],
+            {early_descriptor: {'transfer': {preactivation_asset: 1}},
+             early_pq: Decimal('0.00000001'),
+             legacy_address: fee_coin['amount'] - Decimal('0.01000001')})
         no_early_anchor = node.signrawtransaction(no_early_anchor)
         assert_equal(no_early_anchor['complete'], True)
         assert_raises_rpc_error(-26, 'bad-pq-asset-anchor',
@@ -256,7 +300,10 @@ class PQAssetAnchorTest(RavenTestFramework):
         anchor_input = {'txid': migration_txid, 'vout': anchor_index}
 
         no_anchor = node.createrawtransaction(
-            [asset_input], {migration_descriptor: {'transfer': {asset_name: 1}}})
+            [asset_input, {'txid': fee_coin['txid'], 'vout': fee_coin['vout']}],
+            {migration_descriptor: {'transfer': {asset_name: 1}},
+             pq_address: Decimal('0.00000001'),
+             legacy_address: fee_coin['amount'] - Decimal('0.01000001')})
         no_anchor = node.signrawtransaction(no_anchor)
         assert_equal(no_anchor['complete'], True)
         assert_raises_rpc_error(-26, 'bad-pq-asset-anchor',
@@ -293,17 +340,28 @@ class PQAssetAnchorTest(RavenTestFramework):
         mined = node.generate(1)
         assert spend_txid in node.getblock(mined[0])['tx']
 
-        # A raw spend can pay the exact fee from the anchor and return the
-        # protected asset without native PQ change. The next spend still
-        # needs a new matching anchor; the asset remains in the wallet.
+        # The RVN output of spend_signed is the pin of its asset there. It can't
+        # be spent on its own while that asset is unspent (bad-pq-pin-spend).
         spent_asset_index = self.output_index(
             spend_signed['hex'],
             self.is_asset_script)
         spent_anchor_index = self.output_index(
             spend_signed['hex'], lambda script: script == pq_script)
+        pin_only = node.createrawtransaction(
+            [{'txid': spend_txid, 'vout': spent_anchor_index}],
+            {legacy_address: Decimal('0.8')})
+        pin_only = node.signrawtransaction(pin_only)
+        assert_equal(pin_only['complete'], True)
+        assert_raises_rpc_error(-26, 'bad-pq-pin-spend',
+                                node.sendrawtransaction, pin_only['hex'])
+
+        # Spending the pin with its whole batch is allowed, but a transaction
+        # that pays the asset back to the program with no RVN there is refused:
+        # every asset payment to a PQ address needs its pin (bad-pq-pin-missing).
+        exact_fee_inputs = [{'txid': spend_txid, 'vout': spent_asset_index},
+                            {'txid': spend_txid, 'vout': spent_anchor_index}]
         exact_fee_raw = node.createrawtransaction(
-            [{'txid': spend_txid, 'vout': spent_asset_index},
-             {'txid': spend_txid, 'vout': spent_anchor_index}],
+            exact_fee_inputs,
             {migration_descriptor: {'transfer': {asset_name: 1}},
              legacy_address: Decimal('0.8')})
         exact_fee_signed = node.signrawtransaction(exact_fee_raw)
@@ -312,16 +370,50 @@ class PQAssetAnchorTest(RavenTestFramework):
         assert_equal(len(exact_fee_tx.vout), 2)
         assert not any(output.scriptPubKey == pq_script
                        for output in exact_fee_tx.vout)
-        node.sendrawtransaction(exact_fee_signed['hex'])
+        assert_raises_rpc_error(-26, 'bad-pq-pin-missing',
+                                node.sendrawtransaction, exact_fee_signed['hex'])
+
+        # Moving the asset to a fresh PQ program with a 1 sat pin there spends
+        # the old pin with its whole batch. The next spend from the new program
+        # needs RVN there that can sign: with its pin locked, the wallet refuses.
+        exit_descriptor = node.getnewpqassetaddress()
+        _, exit_address = exit_descriptor.split('|')
+        exit_script = bytes.fromhex(node.validateaddress(exit_address)['scriptPubKey'])
+        exit_raw = node.createrawtransaction(
+            exact_fee_inputs,
+            {exit_descriptor: {'transfer': {asset_name: 1}},
+             exit_address: Decimal('0.00000001'),
+             legacy_address: Decimal('0.8')})
+        exit_signed = node.signrawtransaction(exit_raw)
+        assert_equal(exit_signed['complete'], True)
+        exit_tx = from_hex(CTransaction(), exit_signed['hex'])
+        assert_equal(len(exit_tx.vout), 3)
+        assert not any(output.scriptPubKey == pq_script for output in exit_tx.vout)
+        assert_equal([output.nValue for output in exit_tx.vout
+                      if output.scriptPubKey == exit_script], [1])
+        exit_txid = node.sendrawtransaction(exit_signed['hex'])
         node.generate(1)
         assert_equal(node.listmyassets(asset_name, True)[asset_name]['balance'], 1)
+        # The old pin's batch is gone, so the old pin was ordinary RVN when spent
+        exit_pin = self.lock_rvn_at(node, exit_script)
+        assert_equal(exit_pin, [{'txid': exit_txid, 'vout': self.output_index(
+            exit_signed['hex'], lambda script: script == exit_script)}])
         assert_raises_rpc_error(-25, 'funded matching PQ anchor',
                                 node.transferfromaddress, asset_name,
-                                migration_descriptor, 1, migration_descriptor)
-        node.sendtoaddress(pq_address, Decimal('1'))
+                                exit_descriptor, 1, exit_descriptor)
+        # Unlocked, the pin signs together with its whole batch
+        assert_equal(node.lockunspent(True, exit_pin), True)
+        pin_signed_txid = node.transferfromaddress(asset_name, exit_descriptor, 1,
+                                                   exit_descriptor)[0]
+        pin_signed = from_hex(CTransaction(), node.getrawtransaction(pin_signed_txid))
+        assert (exit_pin[0]['txid'], exit_pin[0]['vout']) in self.input_outpoints(pin_signed)
+        assert_equal([output.nValue for output in pin_signed.vout
+                      if output.scriptPubKey == exit_script], [1])
         node.generate(1)
-        node.transferfromaddress(asset_name, migration_descriptor, 1,
-                                 migration_descriptor)
+        node.sendtoaddress(exit_address, Decimal('1'))
+        node.generate(1)
+        node.transferfromaddress(asset_name, exit_descriptor, 1,
+                                 exit_descriptor)
         node.generate(1)
 
         # Wallet issuance must tag both the root asset and its owner token.
@@ -336,7 +428,8 @@ class PQAssetAnchorTest(RavenTestFramework):
         root_txid = node.issue('PQROOTRECIPIENT', 10, composite_address)[0]
         root_tx = from_hex(CTransaction(), node.getrawtransaction(root_txid))
         tagged_asset_outputs = [output for output in root_tx.vout
-                                if len(output.scriptPubKey) >= 32 and
+                                if len(output.scriptPubKey) > 57 and
+                                output.scriptPubKey[25] == ASSET_OPCODE and
                                 output.scriptPubKey[-32:] == descriptor_program]
         assert_equal(len(tagged_asset_outputs), 2)
         for output in tagged_asset_outputs:
@@ -355,56 +448,61 @@ class PQAssetAnchorTest(RavenTestFramework):
         _, destination_pq = destination_descriptor.split('|')
         destination_script = bytes.fromhex(node.validateaddress(destination_pq)['scriptPubKey'])
         destination_program = destination_script[2:]
+        # The issue paid the holder a 1 sat pin, bound to both issued outputs.
+        root_pin = [(root_txid, index) for index, output in enumerate(root_tx.vout)
+                    if output.scriptPubKey == descriptor_script]
+        assert_equal(len(root_pin), 1)
+        assert_equal(root_tx.vout[root_pin[0][1]].nValue, 1)
+        locked = self.lock_rvn_at(node, descriptor_script)
+        assert_equal(locked, [{'txid': root_pin[0][0], 'vout': root_pin[0][1]}])
         assert_raises_rpc_error(-25, 'funded matching PQ anchor',
                                 node.transfer, 'PQROOTRECIPIENT', 1,
                                 destination_descriptor)
-        source_anchor_txid = node.sendtoaddress(pq_part, Decimal('1'))
+        assert_equal(node.lockunspent(True, locked), True)
+        # Ordinary RVN at the source program is preferred over the pin as its
+        # signer, and is returned to the source in full after its new pin.
+        source_anchor_txid = node.sendtoaddress(pq_part, Decimal('5'))
         node.generate(1)
         source_anchor_vout = self.output_index(
             node.getrawtransaction(source_anchor_txid),
             lambda script: script == descriptor_script)
-        other_native_coins = [
-            {'txid': coin['txid'], 'vout': coin['vout']}
-            for coin in node.listunspent()
-            if (coin['txid'], coin['vout']) !=
-            (source_anchor_txid, source_anchor_vout) and not coin.get('assetName')
-        ]
-        assert other_native_coins
-        assert_equal(node.lockunspent(False, other_native_coins), True)
         transfer_txid = node.transfer('PQROOTRECIPIENT', 1,
-                                    destination_descriptor)[0]
+                                      destination_descriptor, '', 0, '',
+                                      composite_address)[0]
         transfer_tx = from_hex(CTransaction(), node.getrawtransaction(transfer_txid))
         anchor_vin = [index for index, txin in enumerate(transfer_tx.vin)
                       if txin.prevout.hash == int(source_anchor_txid, 16) and
                       txin.prevout.n == source_anchor_vout]
         assert_equal(len(anchor_vin), 1)
         assert_equal(len(transfer_tx.wit.vtxinwit[anchor_vin[0]].scriptWitness.stack), 2)
+        assert root_pin[0] not in self.input_outpoints(transfer_tx)
         transferred = [output for output in transfer_tx.vout
                        if len(output.scriptPubKey) > 57 and
                        output.scriptPubKey[25] == ASSET_OPCODE and
                        output.scriptPubKey[-32:] == destination_program]
         assert_equal(len(transferred), 1)
+        assert_equal([output.nValue for output in transfer_tx.vout
+                      if output.scriptPubKey == destination_script], [1])
         protected_change = [output for output in transfer_tx.vout
                             if len(output.scriptPubKey) > 57 and
                             output.scriptPubKey[25] == ASSET_OPCODE and
                             output.scriptPubKey[-32:] == descriptor_program]
         assert_equal(len(protected_change), 1)
+        # At the source program: the new pin first, then the 5 RVN signer back.
         refreshed_anchor_vouts = [index for index, output in enumerate(transfer_tx.vout)
-                                  if output.scriptPubKey == descriptor_script and
-                                  output.nValue > 0]
-        assert_equal(len(refreshed_anchor_vouts), 1)
+                                  if output.scriptPubKey == descriptor_script]
+        assert_equal([transfer_tx.vout[index].nValue for index in refreshed_anchor_vouts],
+                     [1, 500000000])
         node.generate(1)
         transfer_details = node.gettransaction(transfer_txid)['asset_details']
         assert any(detail.get('category') == 'send' and
                    detail.get('destination') == destination_descriptor
                    for detail in transfer_details)
-        assert not any(detail.get('category') == 'receive' and
-                       detail.get('address') == pq_part
+        # The returned signer is change, not a payment to self
+        assert not any(detail.get('category') == 'send' and detail.get('address') == pq_part
                        for detail in node.gettransaction(transfer_txid)['details'])
         self.restart_node(0, self.extra_args[0])
-        assert not any(detail.get('category') == 'receive' and
-                       detail.get('address') == pq_part
-                       for detail in node.gettransaction(transfer_txid)['details'])
+        node = self.nodes[0]
         second_transfer_txid = node.transferfromaddress(
             'PQROOTRECIPIENT', composite_address, 1,
             destination_descriptor)[0]
@@ -412,17 +510,25 @@ class PQAssetAnchorTest(RavenTestFramework):
                                    node.getrawtransaction(second_transfer_txid))
         refreshed_anchor_vin = [index for index, txin in enumerate(second_transfer.vin)
                                 if txin.prevout.hash == int(transfer_txid, 16) and
-                                txin.prevout.n == refreshed_anchor_vouts[0]]
+                                txin.prevout.n == refreshed_anchor_vouts[1]]
         assert_equal(len(refreshed_anchor_vin), 1)
         assert_equal(len(second_transfer.wit.vtxinwit[refreshed_anchor_vin[0]]
                          .scriptWitness.stack), 2)
         next_anchor_vouts = [index for index, output in enumerate(second_transfer.vout)
-                             if output.scriptPubKey == descriptor_script and
-                             output.nValue > 0]
-        assert_equal(len(next_anchor_vouts), 1)
+                             if output.scriptPubKey == descriptor_script]
+        # A new pin, then the signer returned at its own value.
+        assert_equal([second_transfer.vout[index].nValue for index in next_anchor_vouts],
+                     [1, 500000000])
         node.generate(1)
-        assert_equal(node.lockunspent(False, [
-            {'txid': second_transfer_txid, 'vout': next_anchor_vouts[0]}]), True)
+        # The returned signer is change, not a payment to self, also after a restart.
+        assert not any(detail.get('category') == 'send' and
+                       detail.get('address') == pq_part
+                       for detail in node.gettransaction(second_transfer_txid)['details'])
+        self.restart_node(0, self.extra_args[0])
+        node = self.nodes[0]
+        assert not any(detail.get('category') == 'send' and
+                       detail.get('address') == pq_part
+                       for detail in node.gettransaction(second_transfer_txid)['details'])
         assert_equal(node.listmyassets('PQROOTRECIPIENT', True)
                      ['PQROOTRECIPIENT']['balance'], 10)
 
@@ -432,6 +538,9 @@ class PQAssetAnchorTest(RavenTestFramework):
         assert_raises_rpc_error(-5, 'canonical PQ-only asset destination',
                                 node.reissue, 'PQROOTRECIPIENT', 2,
                                 legacy_address)
+        # With every RVN coin at the source program locked (pins included),
+        # nothing can sign for the owner token there.
+        self.lock_rvn_at(node, descriptor_script)
         assert_raises_rpc_error(-4, 'funded matching PQ anchor',
                                 node.reissue, 'PQROOTRECIPIENT', 2,
                                 destination_descriptor)
@@ -460,18 +569,22 @@ class PQAssetAnchorTest(RavenTestFramework):
                          output.scriptPubKey[-32:] == descriptor_program
                          for output in reissue_tx.vout if len(output.scriptPubKey) > 57), 1)
         reissue_refresh_vouts = [index for index, output in enumerate(reissue_tx.vout)
-                                 if output.scriptPubKey == descriptor_script and
-                                 output.nValue > 0]
-        assert_equal(len(reissue_refresh_vouts), 1)
+                                 if output.scriptPubKey == descriptor_script]
+        # The returned owner token gets a new pin, then the ordinary RVN signer
+        # goes back in full. The new units at the destination get their own pin.
+        assert_equal([reissue_tx.vout[index].nValue for index in reissue_refresh_vouts],
+                     [1, 100000000])
+        assert_equal([output.nValue for output in reissue_tx.vout
+                      if output.scriptPubKey == destination_script], [1])
         node.generate(1)
-        other_reissue_anchors = [
-            {'txid': coin['txid'], 'vout': coin['vout']}
-            for coin in node.listunspent(0)
-            if coin['scriptPubKey'] == descriptor_script.hex() and
-            (coin['txid'], coin['vout']) !=
-            (reissue_txid, reissue_refresh_vouts[0])]
-        if other_reissue_anchors:
-            assert_equal(node.lockunspent(False, other_reissue_anchors), True)
+        # Lock the returned signer: the only RVN left at the source program is
+        # the reissue's pin, whose batch is the owner token. The subasset issue
+        # below spends that token, so the pin signs and is freed.
+        bound_anchor = (reissue_txid, reissue_refresh_vouts[0])
+        assert_equal(node.lockunspent(False, [
+            {'txid': reissue_txid, 'vout': reissue_refresh_vouts[1]}]), True)
+        assert_equal([(coin['txid'], coin['vout']) for coin in node.listunspent(0)
+                      if coin['scriptPubKey'] == descriptor_script.hex()], [bound_anchor])
         assert_equal(node.listmyassets('PQROOTRECIPIENT', True)
                      ['PQROOTRECIPIENT']['balance'], 12)
         assert_equal(node.listmyassets('PQROOTRECIPIENT!', True)
@@ -483,8 +596,8 @@ class PQAssetAnchorTest(RavenTestFramework):
         sub_issue_txid = node.issue(sub_name, 3, destination_descriptor)[0]
         sub_issue = from_hex(CTransaction(), node.getrawtransaction(sub_issue_txid))
         sub_anchor_vin = [index for index, txin in enumerate(sub_issue.vin)
-                          if txin.prevout.hash == int(reissue_txid, 16) and
-                          txin.prevout.n == reissue_refresh_vouts[0]]
+                          if txin.prevout.hash == int(bound_anchor[0], 16) and
+                          txin.prevout.n == bound_anchor[1]]
         assert_equal(len(sub_anchor_vin), 1)
         assert_equal(len(sub_issue.wit.vtxinwit[sub_anchor_vin[0]]
                          .scriptWitness.stack), 2)
@@ -492,6 +605,8 @@ class PQAssetAnchorTest(RavenTestFramework):
                              if output.scriptPubKey == descriptor_script and
                              output.nValue > 0]
         assert_equal(len(sub_refresh_vouts), 1)
+        # The freed pin goes to change; the returned owner token gets a new pin.
+        assert_equal(sub_issue.vout[sub_refresh_vouts[0]].nValue, 1)
         assert_equal(sum(output.scriptPubKey[:25] == pq_only_script and
                          output.scriptPubKey[25] == ASSET_OPCODE and
                          output.scriptPubKey[-32:] == descriptor_program
@@ -817,8 +932,10 @@ class PQAssetAnchorTest(RavenTestFramework):
                          output.scriptPubKey[-32:] == descriptor_program
                          for output in tag_tx.vout
                          if len(output.scriptPubKey) > 57), 1)
-        assert_equal(sum(output.scriptPubKey == descriptor_script and
-                         output.nValue > 0 for output in tag_tx.vout), 1)
+        # Ordinary RVN at the source program signs rather than a pin: the
+        # returned qualifier gets a new pin, then that RVN goes back in full.
+        assert_equal([output.nValue for output in tag_tx.vout
+                      if output.scriptPubKey == descriptor_script], [1, 100000000])
         node.generate(1)
         assert_equal(qualifier_name in node.listtagsforaddress(classical_part), True)
         my_tag = [entry for entry in node.viewmytaggedaddresses()
@@ -884,9 +1001,11 @@ class PQAssetAnchorTest(RavenTestFramework):
             anchor_vin = [index for index, txin in enumerate(tx.vin)
                           if (format(txin.prevout.hash, '064x'), txin.prevout.n)
                           in available_anchors]
-            assert_equal(len(anchor_vin), 1)
-            assert_equal(len(tx.wit.vtxinwit[anchor_vin[0]]
-                             .scriptWitness.stack), 2)
+            # One of them signs; ordinary RVN accumulated at the address by
+            # earlier rounds (signers are returned in full) may also fund the fee.
+            assert anchor_vin
+            for index in anchor_vin:
+                assert_equal(len(tx.wit.vtxinwit[index].scriptWitness.stack), 2)
             assert_equal(sum(output.scriptPubKey[:25] == return_script and
                              output.scriptPubKey[25] == ASSET_OPCODE and
                              output.scriptPubKey[-32:] == return_program
@@ -1143,21 +1262,28 @@ class PQAssetAnchorTest(RavenTestFramework):
                                  drain_descriptor)
         node.generate(1)
 
-        # An explicit RVN change address is honored even when it consumes
-        # the sole anchor for an asset that is returned to its source pair.
+        # An explicit RVN change address is honored while ordinary RVN at the
+        # source signs: the signer goes back to the source in full (after the
+        # new pin), the rest of the change to the explicit address.
         explicit_name = 'PQEXPLICITCHG'
         explicit_descriptor = node.getnewpqassetaddress()
         _, explicit_pq = explicit_descriptor.split('|')
         explicit_script = bytes.fromhex(
             node.validateaddress(explicit_pq)['scriptPubKey'])
-        node.issue(explicit_name, 2, explicit_descriptor)
-        node.sendtoaddress(explicit_pq, Decimal('1'))
+        explicit_issue = node.issue(explicit_name, 2, explicit_descriptor)[0]
+        explicit_signer_txid = node.sendtoaddress(explicit_pq, Decimal('1'))
         node.generate(1)
+        explicit_pin = (explicit_issue, self.output_index(
+            node.getrawtransaction(explicit_issue),
+            lambda script: script == explicit_script))
+        explicit_signer = (explicit_signer_txid, self.output_index(
+            node.getrawtransaction(explicit_signer_txid),
+            lambda script: script == explicit_script))
         explicit_anchors = {
             (coin['txid'], coin['vout']) for coin in node.listunspent()
             if coin['scriptPubKey'] == explicit_script.hex()
         }
-        assert_equal(len(explicit_anchors), 1)
+        assert_equal(explicit_anchors, {explicit_pin, explicit_signer})
         native_change = node.getnewaddress()
         native_change_script = bytes.fromhex(
             node.validateaddress(native_change)['scriptPubKey'])
@@ -1166,25 +1292,26 @@ class PQAssetAnchorTest(RavenTestFramework):
             '', 0, native_change)[0]
         explicit_tx = from_hex(CTransaction(),
                                node.getrawtransaction(explicit_txid))
-        assert explicit_anchors <= self.input_outpoints(explicit_tx)
+        explicit_inputs = self.input_outpoints(explicit_tx)
+        assert explicit_signer in explicit_inputs
+        assert explicit_pin not in explicit_inputs
         assert any(output.scriptPubKey == native_change_script
                    for output in explicit_tx.vout)
-        assert not any(output.scriptPubKey == explicit_script
-                       for output in explicit_tx.vout)
+        assert_equal([output.nValue for output in explicit_tx.vout
+                      if output.scriptPubKey == explicit_script], [1, 100000000])
         node.generate(1)
         assert_equal(node.listmyassets(explicit_name, True)
                      [explicit_name]['balance'], 2)
+        locked = self.lock_rvn_at(node, explicit_script)
         assert_raises_rpc_error(-25, 'funded matching PQ anchor',
                                 node.transferfromaddress, explicit_name,
                                 explicit_descriptor, 1, explicit_descriptor)
-        node.sendtoaddress(explicit_pq, Decimal('1'))
-        node.generate(1)
+        assert_equal(node.lockunspent(True, locked), True)
         node.transferfromaddress(explicit_name, explicit_descriptor, 1,
                                  explicit_descriptor)
         node.generate(1)
 
         # Two protected source programs require two native anchor inputs.
-        # The single default RVN change output refreshes neither program.
         multi_name = 'PQMULTIANCHOR'
         multi_a = node.getnewpqassetaddress()
         multi_b = node.getnewpqassetaddress()
@@ -1195,9 +1322,24 @@ class PQAssetAnchorTest(RavenTestFramework):
         multi_b_script = bytes.fromhex(
             node.validateaddress(multi_b_pq)['scriptPubKey'])
         node.issue(multi_name, 2, multi_a)
-        node.sendtoaddress(multi_a_pq, Decimal('1'))
+        multi_fund_txid = node.sendtoaddress(multi_a_pq, Decimal('1'))
         node.generate(1)
-        node.transferfromaddress(multi_name, multi_a, 1, multi_b)
+        # A hand-built split: one unit back to A, one to B. Each address gets
+        # RVN in the same transaction; the first RVN output to each is its pin
+        # (0.99 RVN at A, 1 sat at B), bound to that unit.
+        multi_asset = node.listmyassets(multi_name, True)[multi_name]['outpoints'][0]
+        multi_fund = {'txid': multi_fund_txid, 'vout': self.output_index(
+            node.getrawtransaction(multi_fund_txid),
+            lambda script: script == multi_a_script)}
+        multi_bind_raw = node.createrawtransaction(
+            [{'txid': multi_asset['txid'], 'vout': multi_asset['vout']}, multi_fund],
+            {multi_b: {'transfer': {multi_name: 1}},
+             multi_a: {'transfer': {multi_name: 1}},
+             multi_a_pq: Decimal('0.99'),
+             multi_b_pq: Decimal('0.00000001')})
+        multi_bind_signed = node.signrawtransaction(multi_bind_raw)
+        assert_equal(multi_bind_signed['complete'], True)
+        node.sendrawtransaction(multi_bind_signed['hex'])
         node.generate(1)
         multi_a_anchors = [
             {'txid': coin['txid'], 'vout': coin['vout']}
@@ -1218,29 +1360,27 @@ class PQAssetAnchorTest(RavenTestFramework):
             if coin['scriptPubKey'] == multi_b_script.hex()
         }
         assert multi_a_anchors
-        assert_equal(len(multi_b_anchors), 1)
+        # B: its 1 sat pin and the ordinary 1 RVN
+        assert_equal(len(multi_b_anchors), 2)
+        # A has only pins: the issue pin (still bound to the owner token) and
+        # the split's 0.99 pin, whose batch is the unit being moved, so that pin
+        # signs for A. Ordinary RVN signs for B and is returned to B. Both units
+        # land at A with a new pin.
         multi_txid = node.transferfromaddresses(
             multi_name, [multi_a, multi_b], 2, multi_a)[0]
         multi_tx = from_hex(CTransaction(), node.getrawtransaction(multi_txid))
         multi_inputs = self.input_outpoints(multi_tx)
         assert multi_inputs & multi_a_anchors
         assert multi_inputs & multi_b_anchors
-        assert not any(output.scriptPubKey in (multi_a_script,
-                                               multi_b_script)
-                       for output in multi_tx.vout)
+        assert any(output.scriptPubKey == multi_a_script for output in multi_tx.vout)
         node.generate(1)
         assert_equal(node.listmyassets(multi_name, True)
                      [multi_name]['balance'], 2)
-        assert_raises_rpc_error(-25, 'funded matching PQ anchor',
-                                node.transferfromaddress, multi_name,
-                                multi_a, 1, multi_b)
-        node.sendtoaddress(multi_a_pq, Decimal('1'))
-        node.generate(1)
         node.transferfromaddress(multi_name, multi_a, 1, multi_b)
         node.generate(1)
 
-        # Raw funding adds fee inputs but does not supply the protected
-        # asset's matching anchor. An explicit anchor and output back to the
+        # Raw funding adds fee inputs and the pin but does not supply the
+        # protected asset's matching anchor. An explicit anchor and output back to the
         # same PQ address allow the next protected spend.
         raw_name = 'PQRAWFUND'
         raw_descriptor = node.getnewpqassetaddress()
@@ -1269,6 +1409,9 @@ class PQAssetAnchorTest(RavenTestFramework):
         unanchored_tx = from_hex(CTransaction(), raw_unanchored)
         assert (raw_anchor['txid'], raw_anchor['vout']) not in \
             self.input_outpoints(unanchored_tx)
+        # Funding adds the pin for the asset payment, but no signer.
+        assert_equal([output.nValue for output in unanchored_tx.vout
+                      if output.scriptPubKey == raw_script], [1])
         raw_unanchored = node.signrawtransaction(raw_unanchored)
         assert_equal(raw_unanchored['complete'], True)
         assert_raises_rpc_error(-26, 'bad-pq-asset-anchor',
@@ -1292,9 +1435,10 @@ class PQAssetAnchorTest(RavenTestFramework):
                                  raw_descriptor)
         node.generate(1)
 
-        # With no native output, the matching anchor is consumed entirely
-        # as a fee. The asset remains controlled and a fresh PQ payment
-        # restores its next spend.
+        # The matching anchor is consumed as fee apart from the 1 sat pin the
+        # asset payment needs. The asset remains controlled; with the address's
+        # RVN locked nothing can sign, and a fresh PQ payment restores its next
+        # spend.
         exact_name = 'PQEXACTFEE'
         exact_descriptor = node.getnewpqassetaddress()
         _, exact_pq = exact_descriptor.split('|')
@@ -1314,13 +1458,23 @@ class PQAssetAnchorTest(RavenTestFramework):
             {exact_descriptor: {'transfer': {exact_name: 1}}})
         exact_signed = node.signrawtransaction(exact_raw)
         assert_equal(exact_signed['complete'], True)
+        assert_raises_rpc_error(-26, 'bad-pq-pin-missing',
+                                node.sendrawtransaction, exact_signed['hex'])
+        exact_raw = node.createrawtransaction(
+            [exact_input, exact_anchor],
+            {exact_descriptor: {'transfer': {exact_name: 1}},
+             exact_pq: Decimal('0.00000001')})
+        exact_signed = node.signrawtransaction(exact_raw)
+        assert_equal(exact_signed['complete'], True)
         exact_txid = node.sendrawtransaction(exact_signed['hex'])
         exact_tx = from_hex(CTransaction(), node.getrawtransaction(exact_txid))
-        assert_equal(len(exact_tx.vout), 1)
+        assert_equal(len(exact_tx.vout), 2)
         assert_equal(exact_tx.vout[0].nValue, 0)
+        assert_equal(exact_tx.vout[1].nValue, 1)
         node.generate(1)
         assert_equal(node.listmyassets(exact_name, True)
                      [exact_name]['balance'], 1)
+        locked = self.lock_rvn_at(node, exact_script)
         assert_raises_rpc_error(-25, 'funded matching PQ anchor',
                                 node.transferfromaddress, exact_name,
                                 exact_descriptor, 1, exact_descriptor)
@@ -1329,6 +1483,7 @@ class PQAssetAnchorTest(RavenTestFramework):
         node.transferfromaddress(exact_name, exact_descriptor, 1,
                                  exact_descriptor)
         node.generate(1)
+        assert_equal(node.lockunspent(True, locked), True)
 
         # Funded raw change below the dust threshold is added to the fee.
         # The protected asset remains owned, but its sole anchor is gone.
@@ -1367,7 +1522,8 @@ class PQAssetAnchorTest(RavenTestFramework):
 
         # Keep 1,000 satoshis of the probe's native change. This is below
         # the wallet's PQ witness-v2 discard threshold, so no change output
-        # can refresh the anchor.
+        # can refresh the anchor; funding then adds the 1 sat pin the asset
+        # payment needs instead.
         dust_outputs[dust_recipient] += (
             Decimal(probe_change.nValue - 1_000) / Decimal(100_000_000))
         dust_raw = node.createrawtransaction(
@@ -1378,17 +1534,20 @@ class PQAssetAnchorTest(RavenTestFramework):
         dust_signed = node.signrawtransaction(dust_funded['hex'])
         assert_equal(dust_signed['complete'], True)
         dust_tx = from_hex(CTransaction(), dust_signed['hex'])
-        assert_equal(len(dust_tx.vout), 2)
+        assert_equal(len(dust_tx.vout), 3)
         assert_equal(self.input_outpoints(dust_tx), {
             (dust_input['txid'], dust_input['vout']),
             (dust_anchor['txid'], dust_anchor['vout']),
         })
-        assert not any(output.scriptPubKey == dust_script
-                       for output in dust_tx.vout)
+        assert_equal([output.nValue for output in dust_tx.vout
+                      if output.scriptPubKey == dust_script], [1])
         dust_txid = node.sendrawtransaction(dust_signed['hex'])
         assert dust_txid in node.getblock(node.generate(1)[0])['tx']
         assert_equal(node.listmyassets(dust_name, True)
                      [dust_name]['balance'], 1)
+        # Only pins are left at the address; locked, nothing can sign.
+        locked = self.lock_rvn_at(node, dust_script)
+        assert_equal(len(locked), 2)
         assert_raises_rpc_error(-25, 'funded matching PQ anchor',
                                 node.transferfromaddress, dust_name,
                                 dust_descriptor, 1, dust_descriptor)
@@ -1404,6 +1563,7 @@ class PQAssetAnchorTest(RavenTestFramework):
             CTransaction(), node.getrawtransaction(dust_restored_txid))
         assert dust_topup in self.input_outpoints(dust_restored)
         node.generate(1)
+        assert_equal(node.lockunspent(True, locked), True)
 
     @staticmethod
     def input_outpoints(tx):

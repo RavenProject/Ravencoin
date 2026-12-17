@@ -1131,9 +1131,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx,
                 for (auto hash : mapAddressesMarkedFrozen.at(pair)) {
                     indexed_transaction_set::iterator i = mapTx.find(hash);
                     if (i != mapTx.end()) {
-                        CValidationState state;
-                        std::vector<std::pair<std::string, uint256>> vReissueAssets;
-                        if (!setAlreadyRemoving.count(hash) && !Consensus::CheckTxAssets(i->GetTx(), state, pcoinsTip, passets, false, vReissueAssets, fTransferOverflowActive, false, nullptr, 0, nullptr, nullptr, AreAssetAuthDeployed())) {
+                        if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                             entries.push_back(&*i);
                             trans.emplace_back(i->GetTx());
                             setAlreadyRemoving.insert(hash);

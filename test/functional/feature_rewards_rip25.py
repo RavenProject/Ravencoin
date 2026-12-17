@@ -14,7 +14,7 @@ A case that finds what looks like a bug records it, the others still run, and al
 recorded failures are raised at the end.
 """
 
-from decimal import Decimal
+from decimal import Decimal, ROUND_DOWN
 import os
 import traceback
 
@@ -22,6 +22,7 @@ from test_framework.authproxy import JSONRPCException
 from test_framework.mininode import CTransaction, CTxOut, from_hex
 from test_framework.script import hash160
 from test_framework.test_framework import RavenTestFramework
+from test_framework.test_node import TestNode
 from test_framework.util import assert_equal, connect_nodes_bi, sync_blocks, sync_mempools, wait_until
 
 ARGS = ['-assetindex', '-fallbackfee=0.0001', '-vbparams=pq_assets:0:999999999999']
@@ -50,6 +51,93 @@ def holder_of(out):
     """The holder ID an output is held under, the key a snapshot uses. Decoders show a
     protected holder's real destination in addresses and its 20-byte ID as holder_id."""
     return out['scriptPubKey'].get('holder_id') or out['scriptPubKey']['addresses'][0]
+
+
+# ---------------- PQ pins (src/consensus/pqanchorbind.h) ----------------
+# Once protected assets and P2AH are active, a transaction paying an asset to a
+# PQ address (witness v2/v3) must also pay RVN to that address; the first such
+# output is the pin, tied to the assets the transaction put there. The wallet
+# adds pins itself; createrawtransaction does not, so this test adds a 1 sat pin
+# to every transaction it builds by hand, and never uses a pin as a signer.
+
+PIN_SAT = 1
+PIN_MAX = 1000  # an RVN output this small at a PQ address is treated as a pin, never as a signer
+
+
+def _push_size(script, i):
+    """(payload length, header length) of the push at script[i], or (None, 0)."""
+    op = script[i]
+    if op < 0x4c:
+        return op, 1
+    if op == 0x4c:
+        return script[i + 1], 2
+    if op == 0x4d:
+        return int.from_bytes(script[i + 1:i + 3], 'little'), 3
+    if op == 0x4e:
+        return int.from_bytes(script[i + 1:i + 5], 'little'), 5
+    return None, 0
+
+
+def pq_pin_script(script):
+    """The RVN script a pin for this output pays, if the output pays an asset to a PQ key or script."""
+    s = bytes(script)
+    # Bare witness v2/v3 program followed by an asset payload
+    if len(s) > 34 and s[0] in (0x52, 0x53) and s[1] == 0x20 and s[34] == 0xc0:
+        return s[:34]
+    # Protected holder form: OP_1 <form> <holder id> DROP DROP OP_RVN_ASSET <payload> <program>
+    # (form 0x51 is a PQ key, 0x53 a PQ script; 0x54, a P2AH, needs no pin)
+    if len(s) > 26 and s[0] == 0x51 and s[1] in (0x51, 0x53) and s[2] == 20 \
+            and s[23:25] == b'\x75\x75' and s[25] == 0xc0:
+        size, header = _push_size(s, 26)
+        if size is not None and len(s) == 26 + header + size + 32:
+            return bytes([0x52 if s[1] == 0x51 else 0x53, 0x20]) + s[-32:]
+    return None
+
+
+def add_pq_pins(tx, fund_out=None):
+    """Give every PQ address tx pays an asset to a 1 sat pin, unless it has one already.
+
+    The pin goes just before an RVN output already paying that address, so that
+    output stays ordinary RVN, else just before the first asset output paying it
+    (an issue's asset outputs have to stay last). With fund_out (an output of tx)
+    the pins are paid out of it, otherwise out of the fee. Returns the count added."""
+    needed = []
+    for out in tx.vout:
+        pin = pq_pin_script(out.scriptPubKey)
+        if pin is not None and pin not in needed:
+            needed.append(pin)
+    added = 0
+    for pin in needed:
+        at = next((i for i, out in enumerate(tx.vout) if bytes(out.scriptPubKey) == pin), None)
+        if at is not None and tx.vout[at].nValue <= PIN_MAX:
+            continue
+        if at is None:
+            at = next(i for i, out in enumerate(tx.vout) if pq_pin_script(out.scriptPubKey) == pin)
+        tx.vout.insert(at, CTxOut(PIN_SAT, pin))
+        added += 1
+    if fund_out is not None:
+        fund_out.nValue -= added * PIN_SAT
+    return added
+
+
+def pin_hand_built_transactions(node):
+    """Make node.signrawtransaction add pins to an unsigned transaction before signing it."""
+    def signrawtransaction(hexstring, *args, **kwargs):
+        try:
+            tx = from_hex(CTransaction(), hexstring)
+            unsigned = tx.vin and all(len(txin.scriptSig) == 0 for txin in tx.vin) and tx.wit.is_null()
+        except Exception:
+            unsigned = False
+        if unsigned and add_pq_pins(tx):
+            hexstring = tx.serialize_without_witness().hex()
+        return TestNode.__getattr__(node, 'signrawtransaction')(hexstring, *args, **kwargs)
+    node.signrawtransaction = signrawtransaction
+
+
+def ordinary_coins(node, address, minconf=1):
+    """RVN coins at a PQ address that are not pins, so a hand-built spend can sign with them."""
+    return [c for c in node.listunspent(minconf, 9999999, [address])
+            if c['amount'] * 100000000 > PIN_MAX and 'asset' not in c]
 
 
 class Holder:
@@ -172,9 +260,18 @@ class RewardsRIP25Test(RavenTestFramework):
         for candidate in sorted(node.listunspent(1), key=lambda c: c['amount']):
             if skip and (candidate['txid'], candidate['vout']) == (skip['txid'], skip['vout']):
                 continue
+            # A PQ program's RVN may be a pin, spendable only with its batch of
+            # assets, so never use one as a plain fee coin
+            if candidate.get('scriptPubKey', '')[:4] in ('5220', '5320'):
+                continue
             if candidate['spendable'] and candidate['amount'] >= need:
                 return candidate
         raise AssertionError('no fee coin')
+
+    def received(self, address, minconf=1):
+        """RVN the wallet received at an address, leaving out the 1 sat pins that came with its assets."""
+        # Payouts here are at least 0.0001 RVN; pins are 1 sat each
+        return self.wallet.getreceivedbyaddress(address, minconf).quantize(Decimal('0.0001'), rounding=ROUND_DOWN)
 
     def fund_payer(self, amount):
         self.miner.sendtoaddress(self.payer.getnewaddress(), amount)
@@ -182,7 +279,11 @@ class RewardsRIP25Test(RavenTestFramework):
 
     def empty_payer(self):
         """Send the payer's whole RVN balance back, so a case controls exactly what it can pay."""
-        balance = self.payer.getbalance()
+        # Pins count in getbalance, but only a spend of their batch can move
+        # them, so the wallet won't select them for a plain send
+        balance = sum(c['amount'] for c in self.payer.listunspent(0)
+                      if c['spendable'] and not (c.get('scriptPubKey', '')[:4] in ('5220', '5320')
+                                                 and c['amount'] * COIN <= PIN_MAX))
         if balance > 0:
             self.payer.sendtoaddress(self.miner.getnewaddress(), balance, '', '', True)
             self.relay()
@@ -255,6 +356,8 @@ class RewardsRIP25Test(RavenTestFramework):
 
     def run_test(self):
         self.failures, self.ran, self.is_mine_cache = [], [], {}
+        for node in self.nodes:
+            pin_hand_built_transactions(node)
         self.miner.generate(450)
         sync_blocks(self.nodes, timeout=120)
         assert_equal(self.miner.getblockchaininfo()['bip9_softforks']['assets']['status'], 'active')
@@ -273,6 +376,10 @@ class RewardsRIP25Test(RavenTestFramework):
         # The P2AH holders' authority, in the miner's wallet
         self.auth_holder = self.miner.getnewpqassetaddress()
         self.miner.issue('AUTHROOT', 1, self.auth_holder)
+        self.mine()
+        # The issue pinned AUTHROOT! at a PQ key, so it can sign a P2AH. Ordinary RVN
+        # there signs its moves.
+        self.miner.sendtoaddress(self.auth_holder.split('|')[1], 3)
         self.mine()
 
         for case in (self.test_rpc_refusals,
@@ -371,13 +478,13 @@ class RewardsRIP25Test(RavenTestFramework):
         self.check(paid == expected, 'CRITICAL', 'key holders paid %s, expected %s' % (paid, expected))
         self.relay()
         self.mine()
-        self.check(self.wallet.getreceivedbyaddress(first.pay_to, 1) == 5, 'HIGH', 'the wallet did not get the payout')
+        self.check(self.received(first.pay_to, 1) == 5, 'HIGH', 'the wallet did not get the payout')
         status = self.status('KEYRVN', height, 'RVN', gross)
         self.check(status != ST_STUCK, 'HIGH', 'a payout that confirmed normally is marked STUCK_TX (%d): the block check runs '
                    'after the mempool dropped the transaction and before the wallet saw the block, and no later batch will run' % status)
         # Mining further never pays again
         self.mine(3)
-        self.check(self.wallet.getreceivedbyaddress(first.pay_to, 1) == 5, 'CRITICAL', 'the payout repeated')
+        self.check(self.received(first.pay_to, 1) == 5, 'CRITICAL', 'the payout repeated')
 
     def form_case(self, label, name, form_holder, other):
         """A form holder and a key holder with equal stakes. The money must reach what the form holder can spend."""
@@ -423,7 +530,7 @@ class RewardsRIP25Test(RavenTestFramework):
         self.check(paid == {self.legacy_holder: 3 * COIN}, 'HIGH', 'classical payout %s' % paid)
         self.relay()
         self.mine()
-        self.check(self.wallet.getreceivedbyaddress(self.legacy_holder, 1) == 3, 'HIGH', 'classical holder not paid')
+        self.check(self.received(self.legacy_holder, 1) == 3, 'HIGH', 'classical holder not paid')
 
     def test_rvn_to_holder_who_left(self):
         self.log.info('A PQ key holder that moved everything after the snapshot: no coin shows its program any more')
@@ -431,23 +538,12 @@ class RewardsRIP25Test(RavenTestFramework):
         self.issue_to('LEFTRVN', {holder: 50, stays: 50})
         height = self.snapshot_at_next_height('LEFTRVN')
         self.mine()
-        # Spend the holder's asset, with a one-shot anchor, leaving nothing at this program
+        # Spend the holder's asset, signed by one-shot RVN, leaving nothing at this program
         wallet = self.wallet
-        self.miner.sendtoaddress(holder.pay_to, 1)
-        self.mine()
-        coins = [c for c in wallet.listmyassets('LEFTRVN', True)['LEFTRVN']['outpoints']
-                 if self.is_held_by(c, holder)]
-        anchor = wallet.listunspent(1, 9999999, [holder.pay_to])[0]
-        elsewhere = self.miner.getnewpqassetaddress()
-        raw = wallet.createrawtransaction(
-            [{'txid': coins[0]['txid'], 'vout': coins[0]['vout']}, {'txid': anchor['txid'], 'vout': anchor['vout']}],
-            {elsewhere: {'transfer': {'LEFTRVN': 50}}, wallet.getnewaddress(): anchor['amount'] - Decimal('0.1')})
-        signed = wallet.signrawtransaction(raw)
-        assert signed['complete'], signed
-        wallet.sendrawtransaction(signed['hex'])
+        self.sweep_program('LEFTRVN', holder, 50, self.miner.getnewpqassetaddress())
         self.relay()
         self.ripe(height)
-        self.check(not wallet.listunspent(0, 9999999, [holder.pay_to]), 'HIGH', 'the setup left an anchor')
+        self.check(not wallet.listunspent(0, 9999999, [holder.pay_to]), 'HIGH', 'the setup left a coin at the program')
         txids = self.distribute('LEFTRVN', height, 'RVN', 6)
         assert txids, 'no payout'
         paid = self.rvn_paid(txids)
@@ -461,22 +557,32 @@ class RewardsRIP25Test(RavenTestFramework):
         self.relay()
         self.mine()
 
-    def move_everything(self, name, holder, amount):
-        """Spend the holder's asset with a one-shot anchor, leaving nothing at its program."""
+    def sweep_program(self, name, holder, amount, destination):
+        """Move the holder's one asset coin away with every RVN coin at its program: a one-shot
+        signer and the pin that came with the asset. The pin may go because its whole batch,
+        that asset coin, is spent in the same transaction."""
         wallet = self.wallet
         self.miner.sendtoaddress(holder.pay_to, 1)
         self.mine()
         coins = [c for c in wallet.listmyassets(name, True)[name]['outpoints'] if self.is_held_by(c, holder)]
-        anchor = wallet.listunspent(1, 9999999, [holder.pay_to])[0]
+        assert_equal(len(coins), 1)
+        rvn = wallet.listunspent(1, 9999999, [holder.pay_to])
+        assert ordinary_coins(wallet, holder.pay_to), rvn
+        inputs = [{'txid': c['txid'], 'vout': c['vout']} for c in coins + rvn]
         raw = wallet.createrawtransaction(
-            [{'txid': coins[0]['txid'], 'vout': coins[0]['vout']}, {'txid': anchor['txid'], 'vout': anchor['vout']}],
-            {self.miner.getnewpqassetaddress(): {'transfer': {name: amount}}, wallet.getnewaddress(): anchor['amount'] - Decimal('0.1')})
+            inputs, {destination: {'transfer': {name: amount}},
+                     wallet.getnewaddress(): sum(c['amount'] for c in rvn) - Decimal('0.1')})
         signed = wallet.signrawtransaction(raw)
         assert signed['complete'], signed
-        wallet.sendrawtransaction(signed['hex'])
+        return wallet.sendrawtransaction(signed['hex'])
+
+    def move_everything(self, name, holder, amount):
+        """Spend the holder's asset with one-shot RVN, leaving nothing at its program."""
+        wallet = self.wallet
+        self.sweep_program(name, holder, amount, self.miner.getnewpqassetaddress())
         self.relay()
         self.mine()
-        assert not wallet.listunspent(0, 9999999, [holder.pay_to]), 'the setup left an anchor'
+        assert not wallet.listunspent(0, 9999999, [holder.pay_to]), 'the setup left a coin at the program'
 
     def test_asset_to_holder_who_left(self):
         self.log.info('An asset payout to a PQ key holder that moved everything lands at its protected form')
@@ -547,7 +653,7 @@ class RewardsRIP25Test(RavenTestFramework):
         self.give(name, issuer, {holder: 50, stays: 30})
         self.fund_anchor(issuer.split('|')[1])
         coins = node.listmyassets(name, True)[name]['outpoints']
-        anchor = node.listunspent(1, 9999999, [issuer.split('|')[1]])[0]
+        anchor = ordinary_coins(node, issuer.split('|')[1])[0]
         fee = self.fee_coin(node, skip=anchor)
         outputs = {anchor['address']: anchor['amount'], node.getnewaddress(): fee['amount'] - Decimal('0.5'),
                    issuer: {'transfer': {name: 19}}}
@@ -808,12 +914,12 @@ class RewardsRIP25Test(RavenTestFramework):
         wait_until(lambda: self.payer.getrawmempool(), err_msg='no retry', timeout=30)
         self.reach_miner(self.payer.getrawmempool())
         self.mine()
-        self.check(self.wallet.getreceivedbyaddress(holder.pay_to, 1) == gross, 'HIGH', 'the retry did not pay')
+        self.check(self.received(holder.pay_to, 1) == gross, 'HIGH', 'the retry did not pay')
         final = self.status('STATUSES', height, 'RVN', gross)
         self.check(final == ST_COMPLETE, 'LOW', 'status after a fully confirmed payout is %s, expected COMPLETE (%d)' %
                    (final, ST_COMPLETE))
         self.mine(3)
-        self.check(self.wallet.getreceivedbyaddress(holder.pay_to, 1) == gross, 'CRITICAL', 'paid more than once')
+        self.check(self.received(holder.pay_to, 1) == gross, 'CRITICAL', 'paid more than once')
         self.fund_payer(100)
 
     def test_exclude_lists(self):
@@ -906,9 +1012,9 @@ class RewardsRIP25Test(RavenTestFramework):
         self.mine()
         status = self.status('STUCKBACK', height, 'RVN', gross)
         self.check(status == ST_COMPLETE, 'HIGH', 'a stuck payout that confirmed has status %s' % status)
-        self.check(self.wallet.getreceivedbyaddress(holder.pay_to, 1) == gross, 'HIGH', 'the payout did not arrive')
+        self.check(self.received(holder.pay_to, 1) == gross, 'HIGH', 'the payout did not arrive')
         self.mine(2)
-        self.check(self.wallet.getreceivedbyaddress(holder.pay_to, 1) == gross, 'CRITICAL', 'paid more than once')
+        self.check(self.received(holder.pay_to, 1) == gross, 'CRITICAL', 'paid more than once')
         self.restart_payer()
 
     def test_frozen_and_restricted_holders(self):
@@ -974,7 +1080,7 @@ class RewardsRIP25Test(RavenTestFramework):
         self.mine()
         self.check_snapshot('TIMING', height, {first.id: 60, second.id: 40})
         coin_ = [c for c in self.wallet.listmyassets('TIMING', True)['TIMING']['outpoints'] if self.is_held_by(c, first)][0]
-        anchor = self.wallet.listunspent(1, 9999999, [first.pay_to])[0]
+        anchor = ordinary_coins(self.wallet, first.pay_to)[0]
         raw = self.wallet.createrawtransaction(
             [{'txid': coin_['txid'], 'vout': coin_['vout']}, {'txid': anchor['txid'], 'vout': anchor['vout']}],
             {moved_to.dest: {'transfer': {'TIMING': 60}}, first.pay_to: anchor['amount'] - Decimal('0.1')})
@@ -1009,7 +1115,7 @@ class RewardsRIP25Test(RavenTestFramework):
         self.miner.sendtoaddress(source.pay_to, 2)
         self.mine()
         coin_ = [c for c in node.listmyassets(name, True)[name]['outpoints'] if self.is_held_by(c, source)][0]
-        anchor = node.listunspent(1, 9999999, [source.pay_to])[0]
+        anchor = ordinary_coins(node, source.pay_to)[0]
         raw = node.createrawtransaction(
             [{'txid': coin_['txid'], 'vout': coin_['vout']}, {'txid': anchor['txid'], 'vout': anchor['vout']}],
             {recipient.dest: {'transfer': {name: amount}}, source.pay_to: anchor['amount'] - Decimal('0.1')})
@@ -1071,7 +1177,7 @@ class RewardsRIP25Test(RavenTestFramework):
         assert txids, 'no payout'
         self.relay()
         self.mine()
-        self.check(self.wallet.getreceivedbyaddress(first.pay_to, 1) == gross, 'HIGH', 'not paid')
+        self.check(self.received(first.pay_to, 1) == gross, 'HIGH', 'not paid')
         self.check(self.status('PAIDREORG', height, 'RVN', gross) == ST_COMPLETE, 'LOW', 'status before the reorg')
         for node in self.nodes:
             node.invalidateblock(block)
@@ -1079,8 +1185,8 @@ class RewardsRIP25Test(RavenTestFramework):
         self.check(self.status('PAIDREORG', height, 'RVN', gross) == ST_INVALIDATED, 'MEDIUM',
                    'status after the snapshot block changed: %s' % self.status('PAIDREORG', height, 'RVN', gross))
         # The confirmed or re-mined payout is one payout
-        self.check(self.wallet.getreceivedbyaddress(first.pay_to, 1) <= gross, 'CRITICAL',
-                   'a reorg made the payout repeat: %s' % self.wallet.getreceivedbyaddress(first.pay_to, 1))
+        self.check(self.received(first.pay_to, 1) <= gross, 'CRITICAL',
+                   'a reorg made the payout repeat: %s' % self.received(first.pay_to, 1))
 
     def crafted_holders(self, name, count):
         """Many PQ key holders nobody needs a key for: each is a random program, enough for a snapshot."""
@@ -1094,10 +1200,11 @@ class RewardsRIP25Test(RavenTestFramework):
             batch = min(remaining, 400)
             self.fund_anchor(issuer.split('|')[1])
             coins = node.listmyassets(name, True)[name]['outpoints']
-            anchor = node.listunspent(1, 9999999, [issuer.split('|')[1]])[0]
-            fee = self.fee_coin(node, skip=anchor)
+            anchor = ordinary_coins(node, issuer.split('|')[1])[0]
+            # Each holder's output comes with its pin, so the transaction is large
+            fee = self.fee_coin(node, need=Decimal(3), skip=anchor)
             left = sum(Decimal(c['amount']) for c in coins) - batch
-            outputs = {anchor['address']: anchor['amount'], node.getnewaddress(): fee['amount'] - Decimal('0.5')}
+            outputs = {anchor['address']: anchor['amount'], node.getnewaddress(): fee['amount'] - Decimal(2)}
             if left > 0:
                 outputs[issuer] = {'transfer': {name: float(left)}}
             inputs = [{'txid': c['txid'], 'vout': c['vout']} for c in coins] + \
@@ -1218,7 +1325,7 @@ class RewardsRIP25Test(RavenTestFramework):
         status = self.status('KILLED', height, 'RVN', gross)
         self.log.info('Status after the kill: %s', status)
         # If the transaction made it to a peer or back from the wallet it is paid once, else it is flagged
-        received = self.wallet.getreceivedbyaddress(first.pay_to, 1)
+        received = self.received(first.pay_to, 1)
         self.check(received in (0, Decimal(20)), 'CRITICAL', 'paid %s to a holder due 20' % received)
         if received == 0:
             in_mempool = txids[0] in self.payer.getrawmempool()
@@ -1228,9 +1335,9 @@ class RewardsRIP25Test(RavenTestFramework):
                 self.payer.resendwallettransactions()
                 self.relay()
         self.mine(3)
-        received = self.wallet.getreceivedbyaddress(first.pay_to, 1)
+        received = self.received(first.pay_to, 1)
         self.check(received == 20 or status == ST_STUCK, 'HIGH', 'the payout never arrived: received %s, status %s' % (received, status))
-        self.check(self.wallet.getreceivedbyaddress(first.pay_to, 1) in (0, Decimal(20)), 'CRITICAL', 'paid twice later on')
+        self.check(self.received(first.pay_to, 1) in (0, Decimal(20)), 'CRITICAL', 'paid twice later on')
 
 
 if __name__ == '__main__':

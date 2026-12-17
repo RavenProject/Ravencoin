@@ -2,8 +2,11 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include "assets/anchorbind.h"
 #include "assets/assets.h"
 #include "assets/assettypes.h"
+#include "assets/authchain.h"
+#include "consensus/authchain.h"
 
 #include "amount.h"
 #include "base58.h"
@@ -86,6 +89,30 @@ static CAssetAuthPreimage _createassetauth_preimage(const UniValue& params)
     return preimage;
 }
 
+/**
+ * Once P2AH and protected assets are both active, refuse to build a P2AH from
+ * owner tokens that don't trace back to a PQ-anchored owner. Consensus would
+ * reject every owner token deposited into such a vault, so building one from
+ * classic owners is refused here instead of discovered later.
+ */
+static void RequireMoversTraceToPQRoot(const CAssetAuthPreimage& preimage)
+{
+    LOCK(cs_main);
+    if (!pauthchaincache || !panchorbindcache || !AreAssetAuthDeployed() || !chainActive.Tip())
+        return;
+    const int activation = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
+    if (activation < 0 || chainActive.Height() + 1 < activation)
+        return;
+    for (const std::string& name : preimage.vOwnerAssetNames) {
+        std::string strError;
+        if (!AuthChainMoversTrace(*pauthchaincache, *panchorbindcache, {name}, strError))
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                strprintf("%s does not trace back to a PQ-anchored owner. A P2AH must be built from owner tokens held "
+                          "at an anchored post-quantum address, or in a P2AH that traces back to one. A classic owner "
+                          "token can be sent to a PQ address, but can't be used to build a P2AH.", name));
+    }
+}
+
 static std::vector<unsigned char> SerializePreimage(const CAssetAuthPreimage& preimage)
 {
     CDataStream ssPreimage(SER_NETWORK, PROTOCOL_VERSION);
@@ -166,6 +193,7 @@ UniValue createassetauthaddress(const JSONRPCRequest& request)
         );
 
     CAssetAuthPreimage preimage = _createassetauth_preimage(request.params);
+    RequireMoversTraceToPQRoot(preimage);
     UniValue result = PreimageToUniValue(preimage);
     AddUnissuedOwnerWarnings(preimage, result);
     return result;
@@ -490,6 +518,7 @@ UniValue addassetauthaddress(const JSONRPCRequest& request)
     }
 
     CAssetAuthPreimage preimage = _createassetauth_preimage(request.params);
+    RequireMoversTraceToPQRoot(preimage);
     std::vector<unsigned char> vchPreimage = SerializePreimage(preimage);
     CAssetAuthID id(preimage.GetHash());
 
@@ -579,6 +608,10 @@ UniValue listassetauthutxos(const JSONRPCRequest& request)
                 continue;
 
             if (pwallet->IsSpent(entry.first, i))
+                continue;
+            // A wallet that doesn't watch this P2AH never sees its spends.
+            const COutPoint op(entry.first, i);
+            if (mempool.isSpent(op) || (nDepth > 0 && !pcoinsTip->HaveCoin(op)))
                 continue;
 
             UniValue utxo(UniValue::VOBJ);
@@ -920,7 +953,9 @@ UniValue spendassetauth(const JSONRPCRequest& request)
             + AssetAuthActivationWarning() +
             "\nSpends UTXOs held at a P2AH (pay-to-asset-hash) address.\n"
             "\nThe wallet automatically selects the owner asset UTXO(s) needed to authorize the spend.\n"
-            "Key-held authorization roots return to the same PQ holder, with its anchor. When an owner token is\n"
+            "Key-held authorization roots return to the same PQ holder, with a new pin. RVN from that holder signs\n"
+            "for them: ordinary RVN is preferred and returned to the holder; otherwise a pin is spent together with\n"
+            "every remaining asset of its batch, and those assets return to the holder too. When an owner token is\n"
             "held at a parent P2AH address (chained authorization), that parent P2AH input is spent and the token\n"
             "is returned to the same parent P2AH address. The wallet must hold at least nrequired of the owner\n"
             "assets (or be able to reach them through a watched P2AH chain).\n"
@@ -1058,7 +1093,6 @@ UniValue spendassetauth(const JSONRPCRequest& request)
 
     if (vDestOuts.empty())
         throw JSONRPCError(RPC_INVALID_PARAMETER, "No outputs specified");
-
     std::string strLostOutput;
     if (!pwallet->CheckOutputsNotLost(vDestOuts, strLostOutput))
         throw JSONRPCError(RPC_WALLET_ERROR, strLostOutput);
@@ -1069,9 +1103,11 @@ UniValue spendassetauth(const JSONRPCRequest& request)
 
     const auto& consensus = GetParams().GetConsensus();
     const int pqAssetActivationHeight = GetPQAssetActivationHeightForPrev(chainActive.Tip(), consensus);
+    // Native RVN at each post-quantum holder: one of them signs for the
+    // holder's owner tokens (ordinary RVN, or a pin with its whole batch).
     std::map<uint256, COutput> pqAnchors;
+    std::vector<COutput> availableCoins;
     if (pqAssetActivationHeight >= 0) {
-        std::vector<COutput> availableCoins;
         pwallet->AvailableCoins(availableCoins, true, nullptr);
         for (const COutput& output : availableCoins) {
             if (!output.fSpendable)
@@ -1207,23 +1243,68 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     std::set<std::string> setAuthAssetsMoved;
 
     std::set<COutPoint> protectedOwnerInputs;
-    std::set<uint256> usedAnchorPrograms;
-    std::vector<CTxOut> returnedAnchors;
+    // Ordinary signer RVN returned in full to its holder, after the holder's pin.
+    std::vector<CTxOut> returnedSigners;
+    // Batch assets that leave with their pin go back to the holder.
+    std::vector<CTxOut> returnedBatchAssets;
+    std::vector<std::pair<int, uint256> > vSignerPrograms;
     for (const auto& keyIn : vKeyAuthInputs) {
         const COutPoint ownerOutpoint(keyIn.output.tx->GetHash(), keyIn.output.i);
         mtx.vin.emplace_back(ownerOutpoint);
         if (pqAssetActivationHeight >= 0) {
             protectedOwnerInputs.insert(ownerOutpoint);
-            if (usedAnchorPrograms.insert(keyIn.pqProgram).second) {
-                const COutput& anchor = pqAnchors.at(keyIn.pqProgram);
-                mtx.vin.emplace_back(COutPoint(anchor.tx->GetHash(), anchor.i));
-                returnedAnchors.push_back(anchor.tx->tx->vout[anchor.i]);
-                nRvnIn += returnedAnchors.back().nValue;
-                nTotalRvnOut += returnedAnchors.back().nValue;
-            }
+            uint256 rootProgram;
+            int nRootVersion = 0;
+            if (!GetPQAssetProgramVersion(keyIn.output.tx->tx->vout[keyIn.output.i].scriptPubKey, rootProgram, nRootVersion) ||
+                (nRootVersion != 2 && nRootVersion != 3))
+                throw JSONRPCError(RPC_WALLET_ERROR, "Cannot decode protected owner destination");
+            const auto signerProgram = std::make_pair(nRootVersion, rootProgram);
+            if (std::find(vSignerPrograms.begin(), vSignerPrograms.end(), signerProgram) == vSignerPrograms.end())
+                vSignerPrograms.push_back(signerProgram);
         }
         mapAssetsIn[keyIn.assetName] += OWNER_ASSET_AMOUNT;
         setAuthAssetsMoved.insert(keyIn.assetName);
+    }
+    {
+        // One native input from each holder signs for its owner tokens:
+        // ordinary RVN (returned), else a pin whose batch already moves, else a
+        // pin with its whole batch (the extra batch assets go back).
+        std::set<COutPoint> excluded;
+        for (const auto& signerProgram : vSignerPrograms) {
+            const COutput* signer = nullptr;
+            bool fReturn = false;
+            std::vector<COutPoint> vBatchToMove;
+            if (!pwallet->ChoosePQSigner(availableCoins, static_cast<unsigned char>(signerProgram.first),
+                                         signerProgram.second, protectedOwnerInputs, excluded, nullptr,
+                                         signer, fReturn, vBatchToMove))
+                throw JSONRPCError(RPC_WALLET_ERROR, strprintf(
+                    "Protected asset input requires a funded matching PQ anchor: no RVN at %s can sign for its owner tokens",
+                    EncodeDestination(HolderDestination(signerProgram.first, signerProgram.second))));
+            const COutPoint signerOutpoint(signer->tx->GetHash(), signer->i);
+            const CTxOut& signerOut = signer->tx->tx->vout[signer->i];
+            excluded.insert(signerOutpoint);
+            mtx.vin.emplace_back(signerOutpoint);
+            nRvnIn += signerOut.nValue;
+            if (fReturn) {
+                returnedSigners.push_back(signerOut);
+                nTotalRvnOut += signerOut.nValue;
+            }
+            std::map<std::string, CAmount> batchAmounts;
+            for (const COutPoint& asset : vBatchToMove) {
+                const auto it = pwallet->mapWallet.find(asset.hash);
+                std::string strName;
+                CAmount nAmount = 0;
+                if (it == pwallet->mapWallet.end() || asset.n >= it->second.tx->vout.size() ||
+                    !GetAssetInfoFromScript(it->second.tx->vout[asset.n].scriptPubKey, strName, nAmount))
+                    throw JSONRPCError(RPC_WALLET_ERROR, "Cannot read an asset of the pin's batch");
+                mtx.vin.emplace_back(asset);
+                protectedOwnerInputs.insert(asset);
+                batchAmounts[strName] += nAmount;
+            }
+            for (const auto& batchAsset : batchAmounts)
+                returnedBatchAssets.emplace_back(0, BuildHeldAssetScript(batchAsset.first, batchAsset.second,
+                                                                         signerProgram.first, signerProgram.second));
+        }
     }
 
     for (const auto& p2ahIn : vP2AHAuthInputs) {
@@ -1241,32 +1322,11 @@ UniValue spendassetauth(const JSONRPCRequest& request)
             mapAssetsIn[utxo.assetName] += utxo.assetAmount;
     }
 
-    if (nRvnIn < nTotalRvnOut + nFeeEstimate) {
-        std::vector<COutput> vAvailableCoins;
-        pwallet->AvailableCoins(vAvailableCoins, true, nullptr);
-        for (const COutput& out : vAvailableCoins) {
-            if (nRvnIn >= nTotalRvnOut + nFeeEstimate)
-                break;
-            if (!out.fSpendable)
-                continue;
-            const COutPoint outpoint(out.tx->GetHash(), out.i);
-            if (out.tx->tx->vout[out.i].scriptPubKey.IsAssetScript() ||
-                std::any_of(mtx.vin.begin(), mtx.vin.end(),
-                            [&](const CTxIn& input) { return input.prevout == outpoint; }))
-                continue;
-            mtx.vin.emplace_back(outpoint);
-            nRvnIn += out.tx->tx->vout[out.i].nValue;
-        }
-
-        if (nRvnIn < nTotalRvnOut + nFeeEstimate)
-            throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Insufficient funds to cover outputs and fee");
-    }
-
     // ---- Build outputs ----
     // 1. Requested destination outputs
     for (const auto& out : vDestOuts)
         mtx.vout.push_back(out);
-    mtx.vout.insert(mtx.vout.end(), returnedAnchors.begin(), returnedAnchors.end());
+    mtx.vout.insert(mtx.vout.end(), returnedBatchAssets.begin(), returnedBatchAssets.end());
 
     // 2. Authorization roots return to their PQ holder (or, before activation, move to
     // fresh keys); chained tokens return to their parent P2AH
@@ -1323,31 +1383,42 @@ UniValue spendassetauth(const JSONRPCRequest& request)
         }
     }
 
-    // 4. RVN change. Leftover RVN aimed at a program whose anchor this spend
-    // already returns is added to that output, so the program still has one
-    // native output and the transaction does not grow.
+    // 4. Pins (RIP-25): every post-quantum holder this transaction pays an asset
+    // to and no RVN gets one, ahead of any other RVN returned to it.
+    nTotalRvnOut += AppendMissingPQPinOutputs(mtx.vout);
+    // 5. Ordinary signer RVN back to its holder.
+    mtx.vout.insert(mtx.vout.end(), returnedSigners.begin(), returnedSigners.end());
+
+    if (nRvnIn < nTotalRvnOut + nFeeEstimate) {
+        std::vector<COutput> vAvailableCoins;
+        pwallet->AvailableCoins(vAvailableCoins, true, nullptr);
+        for (const COutput& out : vAvailableCoins) {
+            if (nRvnIn >= nTotalRvnOut + nFeeEstimate)
+                break;
+            if (!out.fSpendable)
+                continue;
+            const COutPoint outpoint(out.tx->GetHash(), out.i);
+            // A pin may only be spent beside its batch's assets.
+            if (out.tx->tx->vout[out.i].scriptPubKey.IsAssetScript() ||
+                IsBoundPQAnchor(out.tx->tx->vout[out.i].scriptPubKey, outpoint) ||
+                (out.nDepth == 0 && IsPendingPQPin(*out.tx->tx, out.i)) ||
+                std::any_of(mtx.vin.begin(), mtx.vin.end(),
+                            [&](const CTxIn& input) { return input.prevout == outpoint; }))
+                continue;
+            mtx.vin.emplace_back(outpoint);
+            nRvnIn += out.tx->tx->vout[out.i].nValue;
+        }
+
+        if (nRvnIn < nTotalRvnOut + nFeeEstimate)
+            throw JSONRPCError(RPC_WALLET_INSUFFICIENT_FUNDS, "Insufficient funds to cover outputs and fee");
+    }
+
+    // 6. RVN change, as its own output after any pin.
     CScript rvnChangeScript = GetScriptForDestination(changeDest);
     int nChangeOutputIndex = -1;
-    int nAnchorFold = -1;
     if (nRvnIn > nTotalRvnOut) {
-        int version = 0;
-        std::vector<unsigned char> program;
-        if (rvnChangeScript.IsWitnessProgram(version, program) &&
-            (version == 2 || version == 3) && program.size() == 32) {
-            for (unsigned int i = 0; i < mtx.vout.size(); ++i) {
-                int outVersion = 0;
-                std::vector<unsigned char> outProgram;
-                if (mtx.vout[i].scriptPubKey.IsWitnessProgram(outVersion, outProgram) &&
-                    outVersion == version && outProgram == program) {
-                    nAnchorFold = (int)i;
-                    break;
-                }
-            }
-        }
-        if (nAnchorFold < 0) {
-            mtx.vout.push_back(CTxOut(0, rvnChangeScript));
-            nChangeOutputIndex = (int)mtx.vout.size() - 1;
-        }
+        mtx.vout.push_back(CTxOut(0, rvnChangeScript));
+        nChangeOutputIndex = (int)mtx.vout.size() - 1;
     }
 
     // ---- Sign and size the transaction (two passes for fee accuracy) ----
@@ -1384,8 +1455,6 @@ UniValue spendassetauth(const JSONRPCRequest& request)
     CMutableTransaction mtxForSize = mtx;
     if (nChangeOutputIndex >= 0)
         mtxForSize.vout[nChangeOutputIndex].nValue = nRvnIn - nTotalRvnOut;
-    else if (nAnchorFold >= 0)
-        mtxForSize.vout[nAnchorFold].nValue += nRvnIn - nTotalRvnOut;
     if (!signTransaction(mtxForSize))
         throw JSONRPCError(RPC_WALLET_ERROR, "Failed to sign transaction (missing keys or preimage?)");
 
@@ -1400,9 +1469,7 @@ UniValue spendassetauth(const JSONRPCRequest& request)
 
     // Set the real change value (or drop the change output if it would be dust)
     CAmount nChange = nRvnIn - nTotalRvnOut - nFee;
-    if (nAnchorFold >= 0) {
-        mtx.vout[nAnchorFold].nValue += nChange;
-    } else if (nChangeOutputIndex >= 0) {
+    if (nChangeOutputIndex >= 0) {
         if (nChange > 546) { // dust threshold
             mtx.vout[nChangeOutputIndex].nValue = nChange;
         } else {

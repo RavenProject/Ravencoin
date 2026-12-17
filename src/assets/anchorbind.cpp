@@ -8,9 +8,15 @@
 
 #include <vector>
 
-static const char ANCHOR_BIND_STATE = 'S';
-static const char ANCHOR_BIND_UNDO = 'U';
-static const char ANCHOR_BIND_BEST = 'T';
+// Records are keyed by the pin's transaction and program. New prefixes make a
+// database written by an earlier 5.0.1 development build look empty, so
+// startup rebuilds it instead of reading the old layout.
+static const char ANCHOR_BIND_STATE = 'p';
+static const char ANCHOR_BIND_UNDO = 'w';
+static const char ANCHOR_BIND_BEST = 'x';
+static const char ANCHOR_BIND_LEGACY_STATE = 'S';
+static const char ANCHOR_BIND_LEGACY_UNDO = 'U';
+static const char ANCHOR_BIND_LEGACY_BEST = 'T';
 
 CAnchorBindDB* panchorbinddb = nullptr;
 CAnchorBindCache* panchorbindcache = nullptr;
@@ -95,14 +101,16 @@ bool CAnchorBindDB::Wipe()
     cursor->SeekToFirst();
     while (cursor->Valid()) {
         std::pair<char, CAnchorBindKey> stateKey;
-        if (cursor->GetKey(stateKey) && stateKey.first == ANCHOR_BIND_STATE) {
+        if (cursor->GetKey(stateKey) &&
+            (stateKey.first == ANCHOR_BIND_STATE || stateKey.first == ANCHOR_BIND_LEGACY_STATE)) {
             states.push_back(stateKey);
             cursor->Next();
             continue;
         }
         std::pair<char, uint256> blockKey;
         if (cursor->GetKey(blockKey) &&
-            (blockKey.first == ANCHOR_BIND_UNDO || blockKey.first == ANCHOR_BIND_BEST))
+            (blockKey.first == ANCHOR_BIND_UNDO || blockKey.first == ANCHOR_BIND_BEST ||
+             blockKey.first == ANCHOR_BIND_LEGACY_UNDO || blockKey.first == ANCHOR_BIND_LEGACY_BEST))
             blocks.push_back(blockKey);
         cursor->Next();
     }

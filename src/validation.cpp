@@ -701,18 +701,64 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         }
         if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight, nullptr, AreAssetAuthDeployed()))
             return false;
-        if (panchorbindcache && AreAssetAuthDeployed() && pqAssetActivationHeight >= 0) {
+        if (pauthchaincache && panchorbindcache && AreAssetAuthDeployed() && pqAssetActivationHeight >= 0) {
+            // Check against the bind state the next block would have with this
+            // transaction's unconfirmed ancestors in it, as the miner does.
+            // Otherwise a lone spend of an anchor an unconfirmed parent created
+            // or wrote back looks fine here and can never be mined.
+            const int nSpendHeight = GetSpendHeight(view);
+            CAnchorBindCache anchorLayer(panchorbindcache);
+            CAuthChainCache authLayer(pauthchaincache);
+            {
+                LOCK(pool.cs);
+                CCoinsViewMemPool viewAncestors(pcoinsTip, pool);
+                CCoinsViewCache ancestorCoins(&viewAncestors);
+                std::vector<CTransactionRef> ancestors;
+                std::set<uint256> seen;
+                std::vector<uint256> pending;
+                for (const CTxIn& input : tx.vin)
+                    pending.push_back(input.prevout.hash);
+                while (!pending.empty()) {
+                    const uint256 hash = pending.back();
+                    pending.pop_back();
+                    if (!seen.insert(hash).second)
+                        continue;
+                    CTransactionRef parent = pool.get(hash);
+                    if (!parent)
+                        continue;
+                    ancestors.push_back(parent);
+                    for (const CTxIn& input : parent->vin)
+                        pending.push_back(input.prevout.hash);
+                }
+                // Parents before children: an ancestor always has fewer ancestors itself.
+                std::sort(ancestors.begin(), ancestors.end(), [&](const CTransactionRef& a, const CTransactionRef& b) {
+                    return pool.mapTx.find(a->GetHash())->GetCountWithAncestors() <
+                           pool.mapTx.find(b->GetHash())->GetCountWithAncestors();
+                });
+                for (const CTransactionRef& ancestor : ancestors) {
+                    std::vector<Coin> coins;
+                    AnchorBindInputCoins(*ancestor, ancestorCoins, coins);
+                    for (Coin& coin : coins) {
+                        if (!coin.IsSpent() && coin.nHeight == MEMPOOL_HEIGHT)
+                            coin.nHeight = nSpendHeight;
+                    }
+                    std::string strError;
+                    std::set<std::string> touched;
+                    std::set<uint256> fresh;
+                    if (!ApplyPQAnchorBind(*ancestor, coins, anchorLayer, pqAssetActivationHeight, nSpendHeight, strError) ||
+                        !ApplyAuthChain(*ancestor, coins, authLayer, pqAssetActivationHeight, nSpendHeight, touched, fresh, strError))
+                        return state.DoS(0, false, REJECT_INVALID, "bad-pq-pin-ancestor");
+                }
+            }
             std::vector<Coin> anchorCoins;
             AnchorBindInputCoins(tx, view, anchorCoins);
-            if (!CheckPQAnchorBind(tx, anchorCoins, *panchorbindcache, pqAssetActivationHeight,
-                                   GetSpendHeight(view), true, state))
+            for (Coin& coin : anchorCoins) {
+                if (!coin.IsSpent() && coin.nHeight == MEMPOOL_HEIGHT)
+                    coin.nHeight = nSpendHeight;
+            }
+            if (!CheckPQAnchorBind(tx, anchorCoins, anchorLayer, pqAssetActivationHeight, nSpendHeight, true, state))
                 return false;
-        }
-        if (pauthchaincache && panchorbindcache && AreAssetAuthDeployed() && pqAssetActivationHeight >= 0) {
-            std::vector<Coin> authCoins;
-            AnchorBindInputCoins(tx, view, authCoins);
-            if (!CheckAuthChain(tx, authCoins, *pauthchaincache, *panchorbindcache, pqAssetActivationHeight,
-                                GetSpendHeight(view), true, state))
+            if (!CheckAuthChain(tx, anchorCoins, authLayer, anchorLayer, pqAssetActivationHeight, nSpendHeight, true, state))
                 return false;
         }
 
@@ -1170,7 +1216,10 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // Keep track of all restricted assets tx that can become invalid if address or assets are marked as frozen
         if (AreRestrictedAssetsDeployed()) {
             for (auto in : tx.vin) {
-                const Coin coin = pcoinsTip->AccessCoin(in.prevout);
+                // The view already holds every input, including ones that
+                // only exist in the mempool. Reading pcoinsTip missed those,
+                // so confirming a freeze never evicted this spend.
+                const Coin coin = view.AccessCoin(in.prevout);
 
                 if (!coin.IsAsset())
                     continue;
@@ -2071,7 +2120,7 @@ static bool UpdateAnchorBind(const CTransaction& tx, const CCoinsViewCache& inpu
         return false;
     std::string strError;
     if (!ApplyPQAnchorBind(tx, coins, layer, pqActivationHeight, nHeight, strError))
-        return state.DoS(100, error("%s: %s", __func__, strError), REJECT_INVALID, "bad-pq-anchor-bind-state");
+        return state.DoS(100, error("%s: %s", __func__, strError), REJECT_INVALID, "bad-pq-pin-state");
     return true;
 }
 
@@ -3132,7 +3181,8 @@ bool BackfillMyRestrictedIndex(const CChainParams& chainparams)
  *  can fail if those validity checks fail (among other reasons). */
 static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
                   CCoinsViewCache& view, const CChainParams& chainparams, CAssetsCache* assetsCache = nullptr, bool fJustCheck = false, bool ignoreAddressIndex = false,
-                  CMineableAssetsView* mineableBase = nullptr)
+                  CMineableAssetsView* mineableBase = nullptr, CAnchorBindCache* anchorBase = nullptr,
+                  CAuthChainCache* authBase = nullptr)
 {
     // R-01/F-05: block-contextual deployment state for consensus checks and index writers.
     const bool fAssetsDeployedCtx = AreAssetsDeployedAt(pindex->pprev);
@@ -3286,8 +3336,12 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     CMineableAssetsCache mineableLayer(mineableBase ? mineableBase : mineableTip);
     const bool fMineableCtx = assetContext.fMineableAssetsDeployed && assetsCache && (mineableBase || mineableTip);
     // PQ anchor bind uses the same layering: a failed or template block leaves the tip unchanged.
-    std::unique_ptr<CAnchorBindCache> anchorLayer(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
-    std::unique_ptr<CAuthChainCache> authLayer(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
+    // VerifyDB passes its own throwaway layers so reconnecting old blocks never
+    // touches the tip state or its best-block markers.
+    CAnchorBindCache* anchorParent = anchorBase ? anchorBase : panchorbindcache;
+    CAuthChainCache* authParent = authBase ? authBase : pauthchaincache;
+    std::unique_ptr<CAnchorBindCache> anchorLayer(anchorParent ? new CAnchorBindCache(anchorParent) : nullptr);
+    std::unique_ptr<CAuthChainCache> authLayer(authParent ? new CAuthChainCache(authParent) : nullptr);
     if (fMineableCtx) {
         if (!ProcessMineableMaturityAtHeight(pindex->nHeight, mineableLayer)) {
             return state.DoS(100, error("%s: failed to process mineable maturity", __func__),
@@ -3619,11 +3673,11 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         return AbortNode(state, "Failed to commit mineable schedules");
     if (anchorLayer && !CommitAnchorBindLayer(*anchorLayer, pindex->GetBlockHash()))
         return AbortNode(state, "Failed to commit PQ anchor bind state");
-    if (panchorbindcache)
+    if (panchorbindcache && !anchorBase)
         panchorbindcache->SetBestBlock(pindex->GetBlockHash());
     if (authLayer && !CommitAuthChainLayer(*authLayer, pindex->GetBlockHash()))
         return AbortNode(state, "Failed to commit the authorization chain index");
-    if (pauthchaincache)
+    if (pauthchaincache && !authBase)
         pauthchaincache->SetBestBlock(pindex->GetBlockHash());
     /** RVN END */
 
@@ -6242,7 +6296,7 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
             CAssetsCache blockAssets;
             blockAssets.SetVerifyDBPreBlockCache(&assetCache);
             if (!ConnectBlock(block, state, pindex, coins, chainparams, &blockAssets, false, true,
-                              pmineablecache ? &verifyMineable : nullptr))
+                              pmineablecache ? &verifyMineable : nullptr, verifyAnchor.get(), verifyAuth.get()))
                 return error("VerifyDB(): *** found unconnectable block at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
             if (!blockAssets.Flush())
                 return error("VerifyDB(): *** failed to merge historical asset state at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
@@ -6494,8 +6548,13 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
     CAssetsCache assetsCache(*currentActiveAssetCache);
     CMineableAssetsCache mineableCache(pmineablecache);
     CMineableAssetsView* mineableView = pmineablecache ? &mineableCache : nullptr;
-    std::unique_ptr<CAnchorBindCache> anchorCache(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
-    std::unique_ptr<CAuthChainCache> authCache(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
+    // The anchor bind and authorization chain indexes keep their own best
+    // block and are not touched here. Replay re-applies blocks over coins that
+    // may already be spent, which would miscount them; CatchUpAnchorBind and
+    // CatchUpAuthChain bring both indexes to the recovered tip from the block
+    // and undo files instead.
+    std::unique_ptr<CAnchorBindCache> anchorCache;
+    std::unique_ptr<CAuthChainCache> authCache;
 
     std::vector<uint256> hashHeads = view->GetHeadBlocks();
     if (hashHeads.empty()) return true; // We're already in a consistent state.

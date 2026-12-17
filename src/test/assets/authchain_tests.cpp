@@ -23,11 +23,16 @@ namespace {
 
 const int ACTIVATION = 100;
 
+// Programs whose owner tokens were placed with their pin. Bind() adds one.
+std::set<uint256> g_pinned;
+
 class MapAuthView : public CAuthChainView
 {
 public:
     std::map<std::string, CAuthOwnerPlace> owners;
     std::map<uint256, CAssetAuthPreimage> preimages;
+
+    MapAuthView() { g_pinned.clear(); }
 
     bool GetOwner(const std::string& name, CAuthOwnerPlace& place) const override
     {
@@ -35,6 +40,8 @@ public:
         if (it == owners.end() || !it->second.IsPresent())
             return false;
         place = it->second;
+        if ((place.nVersion == 2 || place.nVersion == 3) && g_pinned.count(place.program))
+            place.fPinned = 1;
         return true;
     }
 
@@ -119,12 +126,10 @@ static CAuthOwnerPlace Place(int nVersion, const uint256& program)
     return place;
 }
 
-static void Bind(MapBindView& anchors, int nVersion, const uint256& program)
+/** Treat owner tokens at this program as placed with their pin. */
+static void Bind(MapBindView&, int, const uint256& program)
 {
-    CAnchorBindState state;
-    state.nAnchors = 1;
-    state.nAssets = 1;
-    anchors.Set(CAnchorBindKey(static_cast<unsigned char>(nVersion), program), state);
+    g_pinned.insert(program);
 }
 
 static CMutableTransaction Deposit(const std::string& name, const uint256& program, int nVersion,
@@ -237,7 +242,9 @@ BOOST_AUTO_TEST_CASE(a_loop_does_not_reach_an_anchor)
     chain.SetOwner("ECHO!", Place(1, uint256()));
     BOOST_CHECK(!Accepts(Deposit("ALPHA!", hashE, 4), chain, anchors, true, ACTIVATION, reason));
 
-    // Spending the anchor away un-roots a vault that depends on it.
+    // Vaults are checked when a token is placed in them, not again when a
+    // mover they name changes. Spending the root's anchor is guarded by the
+    // anchor bind rule; the auth chain does not re-check ECHO!'s vault.
     chain.SetOwner("ECHO!", Place(4, hashA));
     chain.SetOwner("ALPHA!", Place(2, root));
     CMutableTransaction spend;
@@ -246,8 +253,99 @@ BOOST_AUTO_TEST_CASE(a_loop_does_not_reach_an_anchor)
     spend.vout.emplace_back(COIN, GetScriptForDestination(CKeyID(uint160())));
     Coin anchor(CTxOut(COIN, GetScriptForWitnessV2PQ(root)), ACTIVATION, false);
     CValidationState state;
-    BOOST_CHECK(!CheckAuthChain(CTransaction(spend), {anchor}, chain, anchors, ACTIVATION, ACTIVATION, true, state));
-    BOOST_CHECK_EQUAL(state.GetRejectReason(), "bad-txns-assetauth-chain");
+    BOOST_CHECK(CheckAuthChain(CTransaction(spend), {anchor}, chain, anchors, ACTIVATION, ACTIVATION, true, state));
+}
+
+BOOST_AUTO_TEST_CASE(a_third_party_vault_cannot_pin_someone_elses_owner_token)
+{
+    const uint256 root = Program(1);
+    const CAssetAuthPreimage victimVault(1, {"VICTIM!"});
+    const uint256 hashVictim = victimVault.GetHash();
+
+    MapAuthView chain;
+    MapBindView anchors;
+    chain.SetOwner("VICTIM!", Place(2, root));
+    Bind(anchors, 2, root);
+
+    // An attacker parks their own owner token in a vault that names VICTIM!.
+    std::string reason;
+    CMutableTransaction park = Deposit("ATTACKER!", hashVictim, 4, &victimVault);
+    BOOST_REQUIRE(Accepts(park, chain, anchors, true, ACTIVATION, reason));
+    std::set<std::string> touched;
+    std::set<uint256> fresh;
+    std::string strError;
+    BOOST_REQUIRE(ApplyAuthChain(CTransaction(park), {}, chain, ACTIVATION, ACTIVATION, touched, fresh, strError));
+
+    // VICTIM!'s holder can still move it to a classical address.
+    CMutableTransaction move;
+    move.nVersion = 2;
+    move.vin.resize(1);
+    CKey key;
+    key.MakeNewKey(true);
+    CScript classical = GetScriptForDestination(key.GetPubKey().GetID());
+    CAssetTransfer("VICTIM!", OWNER_ASSET_AMOUNT).ConstructTransaction(classical);
+    move.vout.emplace_back(0, classical);
+    Coin held(CTxOut(0, Held("VICTIM!", root, 2)), ACTIVATION, false);
+    CValidationState state;
+    BOOST_CHECK(CheckAuthChain(CTransaction(move), {held}, chain, anchors, ACTIVATION, ACTIVATION + 1, true, state));
+}
+
+BOOST_AUTO_TEST_CASE(wide_layered_vaults_are_checked_in_bounded_time)
+{
+    // Layer 0 is fifteen anchored roots. Each later layer is fifteen tokens all
+    // parked in one vault naming every token of the layer below. Without
+    // memoisation tracing the top would visit 15^layers paths.
+    const int width = 15;
+    const int layers = 8;
+    MapAuthView chain;
+    MapBindView anchors;
+    std::vector<std::string> below;
+    for (int i = 0; i < width; ++i) {
+        const std::string name = strprintf("L0T%d!", i);
+        chain.SetOwner(name, Place(2, Program(10 + i)));
+        Bind(anchors, 2, Program(10 + i));
+        below.push_back(name);
+    }
+    for (int layer = 1; layer < layers; ++layer) {
+        const CAssetAuthPreimage vault(1, below);
+        chain.SetPreimage(vault.GetHash(), vault);
+        std::vector<std::string> names;
+        for (int i = 0; i < width; ++i) {
+            const std::string name = strprintf("L%dT%d!", layer, i);
+            chain.SetOwner(name, Place(4, vault.GetHash()));
+            names.push_back(name);
+        }
+        below = names;
+    }
+    const CAssetAuthPreimage top(1, below);
+    chain.SetPreimage(top.GetHash(), top);
+
+    std::string reason;
+    const int64_t start = GetTimeMillis();
+    BOOST_CHECK(Accepts(Deposit("TOP!", top.GetHash(), 4), chain, anchors, true, ACTIVATION, reason));
+    BOOST_CHECK(GetTimeMillis() - start < 2000);
+}
+
+BOOST_AUTO_TEST_CASE(a_trace_over_the_visit_budget_fails_closed)
+{
+    // A chain of 200 single-mover vaults is deeper than the limit.
+    MapAuthView chain;
+    MapBindView anchors;
+    chain.SetOwner("C0!", Place(2, Program(1)));
+    Bind(anchors, 2, Program(1));
+    std::string prev = "C0!";
+    for (int i = 1; i < 200; ++i) {
+        const CAssetAuthPreimage vault(1, {prev});
+        chain.SetPreimage(vault.GetHash(), vault);
+        const std::string name = strprintf("C%d!", i);
+        chain.SetOwner(name, Place(4, vault.GetHash()));
+        prev = name;
+    }
+    const CAssetAuthPreimage top(1, {prev});
+    chain.SetPreimage(top.GetHash(), top);
+    std::string reason;
+    BOOST_CHECK(!Accepts(Deposit("DEEP!", top.GetHash(), 4), chain, anchors, true, ACTIVATION, reason));
+    BOOST_CHECK_EQUAL(reason, "bad-txns-assetauth-chain");
 }
 
 BOOST_AUTO_TEST_CASE(carrier_is_standard_above_the_datacarrier_limit)

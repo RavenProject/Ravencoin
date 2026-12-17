@@ -52,6 +52,9 @@ class P2AHChainsTest(RavenTestFramework):
     def run_test(self):
         node = self.nodes[0]
         self.legacy_owner = node.getnewaddress()
+        # Before the PQ rules apply the wallet still builds a P2AH from any owner
+        # name; afterwards it refuses a classical one, so build it now
+        self.legacy_p2ah = node.addassetauthaddress(1, ['LEGACYROOT!'])['address']
         self.mine(861)
         # A classical owner token, created before the PQ rules
         node.issue('LEGACYROOT', 1000, self.legacy_owner)
@@ -107,7 +110,9 @@ class P2AHChainsTest(RavenTestFramework):
     def test_legacy_root_refused(self):
         self.log.info('A classical owner token cannot authorize a P2AH')
         node = self.nodes[0]
-        address = node.addassetauthaddress(1, ['LEGACYROOT!'])['address']
+        assert_raises_rpc_error(-8, 'does not trace back to a PQ-anchored owner',
+                                node.addassetauthaddress, 1, ['LEGACYROOT!'])
+        address = self.legacy_p2ah
         self.fund(address)
         assert_raises_rpc_error(-4, '', node.spendassetauth, address,
                                 {self.nodes[1].getnewpqaddress(): 1})
@@ -197,6 +202,8 @@ class P2AHChainsTest(RavenTestFramework):
         assert_equal(script['ismine'], True)
         node.issue('SCRIPTROOT', 10, script['asset_destination'])
         self.mine()
+        # Anchor the PQ script, so the owner token there can be named by a P2AH
+        self.fund(script['address'], 2)
         address = node.addassetauthaddress(1, ['SCRIPTROOT!'])['address']
         node.sendmany('', {address: 10, script['address']: 2})
         self.mine()

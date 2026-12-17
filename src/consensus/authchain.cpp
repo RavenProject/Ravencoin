@@ -8,19 +8,19 @@
 #include "streams.h"
 #include "tinyformat.h"
 
-#include <deque>
 #include <limits>
 
 namespace {
 
 const int AUTH_CHAIN_MAX_DEPTH = 128;
+const size_t AUTH_CHAIN_MAX_VISITS = 4096;
 
 bool SamePreimage(const CAssetAuthPreimage& left, const CAssetAuthPreimage& right)
 {
     return left.nRequired == right.nRequired && left.vOwnerAssetNames == right.vOwnerAssetNames;
 }
 
-bool OwnerPlaceFromScript(const CScript& script, int nHeight, int pqActivationHeight,
+bool OwnerPlaceFromScript(const CScript& script, int nHeight, int pqActivationHeight, bool fPinned,
                           std::string& name, CAuthOwnerPlace& place)
 {
     CAmount amount = 0;
@@ -34,6 +34,7 @@ bool OwnerPlaceFromScript(const CScript& script, int nHeight, int pqActivationHe
         place.nVersion = static_cast<uint8_t>(nVersion);
         place.program = program;
         place.fPostActivation = pqActivationHeight >= 0 && nHeight >= pqActivationHeight ? 1 : 0;
+        place.fPinned = (fPinned && nVersion != 4 && place.fPostActivation) ? 1 : 0;
         return true;
     }
     place.nVersion = 1;
@@ -57,244 +58,106 @@ bool RevealFromInput(const CTransaction& tx, const Coin& coin, size_t nInput, CA
     return false;
 }
 
-struct BindTally {
-    uint32_t nativeIn{0};
-    uint32_t assetIn{0};
-    uint32_t nativeOut{0};
-    uint32_t assetOut{0};
-};
-
-enum class BindKind { None, Native, Asset };
-
-bool ClassifyBind(const CScript& script, CAnchorBindKey& key, BindKind& kind)
-{
-    int nVersion = -1;
-    std::vector<unsigned char> program;
-    if (script.IsWitnessProgram(nVersion, program) &&
-        (nVersion == 2 || nVersion == 3) && program.size() == 32) {
-        key.version = static_cast<unsigned char>(nVersion);
-        std::copy(program.begin(), program.end(), key.program.begin());
-        kind = BindKind::Native;
-        return true;
-    }
-    std::string name;
-    CAmount amount = 0;
-    uint256 assetProgram;
-    int assetVersion = 0;
-    if (!GetAssetInfoFromScript(script, name, amount) ||
-        !GetPQAssetProgramVersion(script, assetProgram, assetVersion) ||
-        (assetVersion != 2 && assetVersion != 3))
-        return false;
-    key.version = static_cast<unsigned char>(assetVersion);
-    key.program = assetProgram;
-    kind = BindKind::Asset;
-    return true;
-}
-
-/** Post-transaction bind counts for programs this transaction touches.
- *  The classification matches ApplyPQAnchorBind. */
-bool PostBind(const CTransaction& tx, const std::vector<Coin>& vinCoins, const CAnchorBindView& anchors,
-              int pqActivationHeight, int nHeight, std::map<CAnchorBindKey, CAnchorBindState>& post,
-              std::string& strError)
-{
-    post.clear();
-    if (pqActivationHeight < 0 || nHeight < pqActivationHeight)
-        return true;
-    std::map<CAnchorBindKey, BindTally> tally;
-    const uint32_t activation = static_cast<uint32_t>(pqActivationHeight);
-    for (const Coin& coin : vinCoins) {
-        if (coin.IsSpent() || coin.nHeight < activation)
-            continue;
-        CAnchorBindKey key;
-        BindKind kind = BindKind::None;
-        if (!ClassifyBind(coin.out.scriptPubKey, key, kind))
-            continue;
-        if (kind == BindKind::Native)
-            tally[key].nativeIn++;
-        else
-            tally[key].assetIn++;
-    }
-    for (const CTxOut& output : tx.vout) {
-        CAnchorBindKey key;
-        BindKind kind = BindKind::None;
-        if (!ClassifyBind(output.scriptPubKey, key, kind))
-            continue;
-        if (kind == BindKind::Native)
-            tally[key].nativeOut++;
-        else
-            tally[key].assetOut++;
-    }
-    for (const auto& item : tally) {
-        CAnchorBindState state;
-        anchors.Get(item.first, state);
-        const BindTally& count = item.second;
-        if (state.nAnchors < count.nativeIn || state.nAssets < count.assetIn) {
-            strError = "bad-pq-anchor-bind-state";
-            return false;
-        }
-        const uint32_t anchorsLeft = state.nAnchors - count.nativeIn;
-        const uint32_t assetsLeft = state.nAssets - count.assetIn;
-        if (anchorsLeft > std::numeric_limits<uint32_t>::max() - count.nativeOut ||
-            assetsLeft > std::numeric_limits<uint32_t>::max() - count.assetOut) {
-            strError = "bad-pq-anchor-bind-state";
-            return false;
-        }
-        state.nAnchors = anchorsLeft + count.nativeOut;
-        state.nAssets = assetsLeft + count.assetOut;
-        post[item.first] = state;
-    }
-    return true;
-}
-
-class BindOverlay : public CAnchorBindView
-{
-public:
-    BindOverlay(const CAnchorBindView& baseIn, const std::map<CAnchorBindKey, CAnchorBindState>& postIn)
-        : base(baseIn), post(postIn) {}
-
-    bool Get(const CAnchorBindKey& key, CAnchorBindState& state) const override
-    {
-        std::map<CAnchorBindKey, CAnchorBindState>::const_iterator found = post.find(key);
-        if (found != post.end()) {
-            state = found->second;
-            return true;
-        }
-        return base.Get(key, state);
-    }
-
-    void Set(const CAnchorBindKey&, const CAnchorBindState&) override {}
-
-private:
-    const CAnchorBindView& base;
-    const std::map<CAnchorBindKey, CAnchorBindState>& post;
-};
-
 bool LookupPreimage(const CAuthChainView& chain, const uint256& program, CAssetAuthPreimage& preimage)
 {
     return chain.GetPreimage(program, preimage);
 }
 
-bool IsAnchoredRoot(const CAuthOwnerPlace& place, const CAnchorBindView& anchors)
+/** An owner token at a post-quantum program, placed there with its pin. */
+bool IsAnchoredRoot(const CAuthOwnerPlace& place, const CAnchorBindView&)
 {
-    if ((place.nVersion != 2 && place.nVersion != 3) || !place.fPostActivation)
-        return false;
-    CAnchorBindState state;
-    CAnchorBindKey key(place.nVersion, place.program);
-    return anchors.Get(key, state) && state.IsBound();
+    return (place.nVersion == 2 || place.nVersion == 3) && place.fPostActivation && place.fPinned;
 }
 
 /** Every name in the vault that holds `name` reaches an anchored root without
- *  crossing a cycle or a hop deeper than AUTH_CHAIN_MAX_DEPTH. */
-bool VaultTraces(const CAuthChainView& chain, const CAnchorBindView& anchors, const std::string& name,
-                 std::string& strError)
+ *  crossing a cycle or a hop deeper than AUTH_CHAIN_MAX_DEPTH.
+ *
+ *  Owners already shown to reach a root are remembered, and the whole walk
+ *  is capped at AUTH_CHAIN_MAX_VISITS. Without both, vaults that each name
+ *  many owner tokens of the layer below would make the walk exponential. */
+bool TraceMovers(const CAuthChainView& chain, const CAnchorBindView& anchors,
+                 const std::vector<std::string>& movers, const std::set<std::string>& seed,
+                 std::set<std::string>& proven, std::string& strError)
 {
-    CAuthOwnerPlace held;
-    if (!chain.GetOwner(name, held) || held.nVersion != 4) {
-        strError = "bad-txns-assetauth-chain";
+    strError = "bad-txns-assetauth-chain";
+    if (movers.empty())
         return false;
-    }
-    CAssetAuthPreimage preimage;
-    if (!LookupPreimage(chain, held.program, preimage) || preimage.vOwnerAssetNames.empty()) {
-        strError = "bad-txns-assetauth-chain";
-        return false;
-    }
-
-    std::map<std::string, CAuthOwnerPlace> places;
-    chain.ForEachOwner([&](const std::string& owner, const CAuthOwnerPlace& place) {
-        places[owner] = place;
-    });
-    places[name] = held;
-
-    const auto placeOf = [&](const std::string& owner, CAuthOwnerPlace& place) {
-        std::map<std::string, CAuthOwnerPlace>::const_iterator found = places.find(owner);
-        if (found == places.end())
-            return false;
-        place = found->second;
-        return place.IsPresent();
-    };
-
-    std::set<std::string> stack;
+    size_t visits = 0;
+    std::set<std::string> stack = seed;
     const auto traces = [&](const auto& self, const std::string& owner) -> bool {
-        if (stack.size() >= AUTH_CHAIN_MAX_DEPTH)
+        if (++visits > AUTH_CHAIN_MAX_VISITS)
             return false;
-        if (!stack.insert(owner).second)
+        if (stack.count(owner) || stack.size() >= AUTH_CHAIN_MAX_DEPTH)
             return false;
+        if (proven.count(owner))
+            return true;
         CAuthOwnerPlace place;
-        if (!placeOf(owner, place)) {
-            stack.erase(owner);
+        if (!chain.GetOwner(owner, place) || !place.IsPresent())
             return false;
-        }
         if (IsAnchoredRoot(place, anchors)) {
-            stack.erase(owner);
+            proven.insert(owner);
             return true;
         }
-        if (place.nVersion != 4) {
-            stack.erase(owner);
+        if (place.nVersion != 4)
             return false;
-        }
         CAssetAuthPreimage next;
-        if (!LookupPreimage(chain, place.program, next)) {
-            stack.erase(owner);
+        if (!LookupPreimage(chain, place.program, next) || next.vOwnerAssetNames.empty())
             return false;
-        }
+        stack.insert(owner);
         for (const std::string& child : next.vOwnerAssetNames) {
-            if (!self(self, child)) {
-                stack.erase(owner);
-                return false;
-            }
+            if (!self(self, child))
+                return false; // any failure fails the whole check, so the stack need not be unwound
         }
         stack.erase(owner);
-        return !next.vOwnerAssetNames.empty();
+        proven.insert(owner);
+        return true;
     };
 
-    stack.insert(name);
-    for (const std::string& mover : preimage.vOwnerAssetNames) {
-        if (!traces(traces, mover)) {
-            strError = "bad-txns-assetauth-chain";
+    for (const std::string& mover : movers) {
+        if (!traces(traces, mover))
             return false;
-        }
     }
+    strError.clear();
     return true;
 }
 
-bool ChainsHold(const CAuthChainView& chain, const CAnchorBindView& anchors,
-                const std::set<std::string>& touched, std::string& strError)
+bool VaultTraces(const CAuthChainView& chain, const CAnchorBindView& anchors, const std::string& name,
+                 std::set<std::string>& proven, std::string& strError)
 {
-    if (touched.empty())
-        return true;
+    strError = "bad-txns-assetauth-chain";
+    CAuthOwnerPlace held;
+    if (!chain.GetOwner(name, held) || held.nVersion != 4)
+        return false;
+    CAssetAuthPreimage preimage;
+    if (!LookupPreimage(chain, held.program, preimage))
+        return false;
+    // The token itself is on the stack: a vault naming the token it holds is a loop.
+    return TraceMovers(chain, anchors, preimage.vOwnerAssetNames, {name}, proven, strError);
+}
 
-    std::set<std::string> dirty = touched;
-    std::deque<std::string> queue(touched.begin(), touched.end());
-    while (!queue.empty()) {
-        const std::string name = queue.front();
-        queue.pop_front();
-        chain.ForEachOwner([&](const std::string& owner, const CAuthOwnerPlace& place) {
-            if (place.nVersion != 4 || dirty.count(owner))
-                return;
-            CAssetAuthPreimage preimage;
-            if (!LookupPreimage(chain, place.program, preimage))
-                return;
-            for (const std::string& mover : preimage.vOwnerAssetNames) {
-                if (mover == name) {
-                    dirty.insert(owner);
-                    queue.push_back(owner);
-                    return;
-                }
-            }
-        });
-    }
-
-    for (const std::string& name : dirty) {
-        CAuthOwnerPlace place;
-        if (!chain.GetOwner(name, place) || place.nVersion != 4)
-            continue;
-        if (!VaultTraces(chain, anchors, name, strError))
+/** Each owner token this transaction places at a P2AH must trace back to an
+ *  anchored post-quantum root. Vaults the transaction does not touch are not
+ *  re-checked: whoever named a token as a mover in their own vault cannot
+ *  restrict where that token's holder moves it. */
+bool ChainsHold(const CAuthChainView& chain, const CAnchorBindView& anchors,
+                const std::set<std::string>& placed, std::string& strError)
+{
+    std::set<std::string> proven;
+    for (const std::string& name : placed) {
+        if (!VaultTraces(chain, anchors, name, proven, strError))
             return false;
     }
     return true;
 }
 
 } // namespace
+
+bool AuthChainMoversTrace(const CAuthChainView& chain, const CAnchorBindView& anchors,
+                          const std::vector<std::string>& movers, std::string& strError)
+{
+    std::set<std::string> proven;
+    return TraceMovers(chain, anchors, movers, {}, proven, strError);
+}
 
 bool ParseAuthChainCarrier(const CScript& script, std::vector<CAssetAuthPreimage>& preimages)
 {
@@ -368,11 +231,12 @@ bool ApplyAuthChain(const CTransaction& tx, const std::vector<Coin>& vinCoins, C
                 continue;
             if (!coin.out.scriptPubKey.IsPayToAssetAuthHash() && !coin.out.scriptPubKey.IsP2AHHeldAssetScript())
                 continue;
+            // Before P2AH is enforced a v4 output has no spending rule, so an
+            // input that reveals nothing usable records nothing. Once it is
+            // enforced, CheckAuthChain rejects that input.
             CAssetAuthPreimage preimage;
-            if (!RevealFromInput(tx, coin, i, preimage)) {
-                strError = "bad-txns-assetauth-bad-preimage";
-                return false;
-            }
+            if (!RevealFromInput(tx, coin, i, preimage))
+                continue;
             if (!addReveal(preimage))
                 return false;
         }
@@ -405,15 +269,22 @@ bool ApplyAuthChain(const CTransaction& tx, const std::vector<Coin>& vinCoins, C
                 continue;
             std::string name;
             CAuthOwnerPlace place;
-            if (!OwnerPlaceFromScript(coin.out.scriptPubKey, coin.nHeight, pqActivationHeight, name, place))
+            if (!OwnerPlaceFromScript(coin.out.scriptPubKey, coin.nHeight, pqActivationHeight, false, name, place))
                 continue;
             next[name] = CAuthOwnerPlace();
         }
     }
+    std::map<std::pair<unsigned char, uint256>, uint32_t> pins;
+    GetPQPinOutputs(tx, pins);
     for (const CTxOut& output : tx.vout) {
         std::string name;
         CAuthOwnerPlace place;
-        if (!OwnerPlaceFromScript(output.scriptPubKey, nHeight, pqActivationHeight, name, place))
+        uint256 program;
+        int nVersion = 0;
+        const bool fPinned = GetPQAssetProgramVersion(output.scriptPubKey, program, nVersion) &&
+            (nVersion == 2 || nVersion == 3) &&
+            pins.count(std::make_pair(static_cast<unsigned char>(nVersion), program));
+        if (!OwnerPlaceFromScript(output.scriptPubKey, nHeight, pqActivationHeight, fPinned, name, place))
             continue;
         next[name] = place;
     }
@@ -501,6 +372,21 @@ bool CheckAuthChain(const CTransaction& tx, const std::vector<Coin>& vinCoins, C
         CAuthChainView& base;
     };
 
+    if (!tx.IsCoinBase()) {
+        if (vinCoins.size() != tx.vin.size())
+            return state.DoS(100, false, REJECT_INVALID, "bad-txns-assetauth-chain");
+        for (size_t i = 0; i < tx.vin.size(); ++i) {
+            const Coin& coin = vinCoins[i];
+            if (coin.IsSpent())
+                continue;
+            if (!coin.out.scriptPubKey.IsPayToAssetAuthHash() && !coin.out.scriptPubKey.IsP2AHHeldAssetScript())
+                continue;
+            CAssetAuthPreimage preimage;
+            if (!RevealFromInput(tx, coin, i, preimage))
+                return state.DoS(100, false, REJECT_INVALID, "bad-txns-assetauth-bad-preimage");
+        }
+    }
+
     Overlay overlay(chain);
     std::set<std::string> touched;
     std::set<uint256> fresh;
@@ -508,28 +394,16 @@ bool CheckAuthChain(const CTransaction& tx, const std::vector<Coin>& vinCoins, C
     if (!ApplyAuthChain(tx, vinCoins, overlay, pqActivationHeight, nHeight, touched, fresh, strError))
         return state.DoS(100, false, REJECT_INVALID, strError);
 
-    std::map<CAnchorBindKey, CAnchorBindState> post;
-    if (!PostBind(tx, vinCoins, anchors, pqActivationHeight, nHeight, post, strError))
-        return state.DoS(100, false, REJECT_INVALID, strError);
-    for (const auto& item : post) {
-        CAnchorBindState before;
-        anchors.Get(item.first, before);
-        if (before.IsBound() == item.second.IsBound())
-            continue;
-        overlay.ForEachOwner([&](const std::string& name, const CAuthOwnerPlace& place) {
-            if (place.nVersion == item.first.version && place.program == item.first.program)
-                touched.insert(name);
-        });
+    std::set<std::string> placed;
+    for (const std::string& name : touched) {
+        CAuthOwnerPlace place;
+        if (overlay.GetOwner(name, place) && place.nVersion == 4)
+            placed.insert(name);
     }
-    if (!fresh.empty()) {
-        overlay.ForEachOwner([&](const std::string& name, const CAuthOwnerPlace& place) {
-            if (place.nVersion == 4 && fresh.count(place.program))
-                touched.insert(name);
-        });
-    }
+    if (placed.empty())
+        return true;
 
-    BindOverlay bound(anchors, post);
-    if (!ChainsHold(overlay, bound, touched, strError))
+    if (!ChainsHold(overlay, anchors, placed, strError))
         return state.DoS(100, false, REJECT_INVALID, "bad-txns-assetauth-chain");
     return true;
 }

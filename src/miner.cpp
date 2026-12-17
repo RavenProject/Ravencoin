@@ -61,6 +61,13 @@ static bool KeepAuthChainPackage(const std::vector<CTxMemPool::txiter>& package,
         const CTransaction& tx = it->GetTx();
         std::vector<Coin> coins;
         AnchorBindInputCoins(tx, view, coins);
+        // The view reads through the mempool. A parent chosen for this block
+        // creates its outputs at this height, which is how ConnectBlock will
+        // count them; the mempool height would leave them uncounted.
+        for (Coin& coin : coins) {
+            if (!coin.IsSpent() && coin.nHeight == MEMPOOL_HEIGHT)
+                coin.nHeight = nHeight;
+        }
         CValidationState state;
         if (!CheckPQAnchorBind(tx, coins, anchorTrial, activation, nHeight, true, state) ||
             !CheckAuthChain(tx, coins, authTrial, anchorTrial, activation, nHeight, true, state))

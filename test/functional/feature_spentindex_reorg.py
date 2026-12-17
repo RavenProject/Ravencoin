@@ -32,9 +32,11 @@ class SpentIndexReorgTest(RavenTestFramework):
         holder = node.getnewpqassetaddress()
         node.issue("RIPKEY", 1000, holder)
         node.generate(1)
-        p2ah = node.addassetauthaddress(1, ["RIPKEY!"])["address"]
+        # Anchor the holder first: a P2AH can only be built from an owner
+        # token that traces back to an anchored post-quantum address.
         node.sendmany("", {holder.split("|")[1]: 2})
         node.generate(1)
+        p2ah = node.addassetauthaddress(1, ["RIPKEY!"])["address"]
         node.transfer("RIPKEY", 20, p2ah)
         node.generate(1)
         node.sendmany("", {holder.split("|")[1]: 2, p2ah: 2})

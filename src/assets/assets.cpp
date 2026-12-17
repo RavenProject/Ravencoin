@@ -4202,7 +4202,10 @@ bool CAssetsCache::GetAssetMetaDataIfExists(const std::string &name, CNewAsset &
         CNewAsset original;
         nHeight = 0;
         blockHash.SetNull();
-        GetIssuedAssetMetaData(name, original, nHeight, blockHash);
+        // A reissue only exists on top of its issue. When a disconnect removed
+        // the issue, the cached reissue data must not keep the asset alive.
+        if (!GetIssuedAssetMetaData(name, original, nHeight, blockHash))
+            return false;
         asset = *pReissued;
         return true;
     }

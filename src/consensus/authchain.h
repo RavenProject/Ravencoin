@@ -28,13 +28,16 @@ struct CAuthOwnerPlace
     uint8_t nVersion;
     uint256 program;
     uint8_t fPostActivation;
+    // Set when the transaction that placed the token at a post-quantum program
+    // also paid that program its pin. The pin can't leave while the token stays.
+    uint8_t fPinned;
 
-    CAuthOwnerPlace() : nVersion(0), fPostActivation(0) {}
+    CAuthOwnerPlace() : nVersion(0), fPostActivation(0), fPinned(0) {}
     bool IsPresent() const { return nVersion != 0; }
     bool operator==(const CAuthOwnerPlace& other) const
     {
         return nVersion == other.nVersion && program == other.program &&
-               fPostActivation == other.fPostActivation;
+               fPostActivation == other.fPostActivation && fPinned == other.fPinned;
     }
 
     ADD_SERIALIZE_METHODS;
@@ -45,6 +48,7 @@ struct CAuthOwnerPlace
         READWRITE(nVersion);
         READWRITE(program);
         READWRITE(fPostActivation);
+        READWRITE(fPinned);
     }
 };
 
@@ -65,6 +69,14 @@ public:
  * transaction pays. The script is OP_RETURN OP_4 <preimage> repeated.
  * Returns false when the script is not that carrier.
  */
+/**
+ * Whether every owner token in movers reaches an anchored post-quantum root,
+ * as CheckAuthChain walks it. Used by wallet RPCs that build a P2AH so they
+ * refuse movers whose vault could never hold an owner token.
+ */
+bool AuthChainMoversTrace(const CAuthChainView& chain, const CAnchorBindView& anchors,
+                          const std::vector<std::string>& movers, std::string& strError);
+
 bool ParseAuthChainCarrier(const CScript& script, std::vector<CAssetAuthPreimage>& preimages);
 bool IsAuthChainCarrier(const CScript& script);
 CScript AuthChainCarrierScript(const std::vector<CAssetAuthPreimage>& preimages);
@@ -81,10 +93,13 @@ bool ApplyAuthChain(const CTransaction& tx, const std::vector<Coin>& vinCoins, C
 
 /**
  * After P2AH and protected assets are both active, every owner token this
- * transaction leaves at a P2AH, and every vault that depends on a token the
- * transaction moves, must reach a post-quantum owner root whose program still
- * holds its native anchor. Naming a token as one of its own movers, a cycle,
- * an unknown preimage, or a root that is not anchored fails the transaction.
+ * transaction places at a P2AH must reach a pinned post-quantum owner root,
+ * directly or through other P2AH vaults, using the state after this
+ * transaction. The anchors view is not consulted; it is kept for callers. Naming a token as one of its own movers, a cycle, an unknown
+ * preimage, a walk over the depth or visit limit, or a root that is not
+ * anchored fails the transaction. Every P2AH input must reveal a strict
+ * preimage. Vaults the transaction does not place are not re-checked, so a
+ * third party naming someone else's token as a mover cannot restrict it.
  * The view is not modified.
  */
 bool CheckAuthChain(const CTransaction& tx, const std::vector<Coin>& vinCoins, CAuthChainView& chain,

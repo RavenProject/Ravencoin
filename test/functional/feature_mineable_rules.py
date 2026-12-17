@@ -29,8 +29,9 @@ from test_framework.authproxy import JSONRPCException
 from test_framework.blocktools import add_witness_commitment, create_block, create_coinbase
 from test_framework.mininode import CTransaction, CTxOut, from_hex
 from test_framework.test_framework import RavenTestFramework
+from test_framework.test_node import TestNode
 from test_framework import util as test_util
-from test_framework.util import assert_equal, connect_nodes_bi, disconnect_nodes, sync_blocks, wait_until
+from test_framework.util import assert_equal, assert_raises_rpc_error, connect_nodes_bi, disconnect_nodes, sync_blocks, wait_until
 
 ARGS = ['-assetindex', '-fallbackfee=0.0001', '-vbparams=pq_assets:0:999999999999']
 COIN = 100000000
@@ -82,6 +83,93 @@ def fund_program(root_name):
     """SHA256 of the canonical 1-of-1 preimage over the owner token, worked out without the node."""
     owner = (root_name + '!').encode()
     return hashlib.sha256(bytes([1, 1, len(owner)]) + owner).digest()
+
+
+# ---------------- PQ pins (src/consensus/pqanchorbind.h) ----------------
+# Once protected assets and P2AH are active, a transaction paying an asset to a
+# PQ address (witness v2/v3) must also pay RVN to that address; the first such
+# output is the pin, tied to the assets the transaction put there. The wallet
+# adds pins itself; createrawtransaction does not, so this test adds a 1 sat pin
+# to every transaction and coinbase claim it builds by hand, and never uses a pin as a signer.
+
+PIN_SAT = 1
+PIN_MAX = 1000  # an RVN output this small at a PQ address is treated as a pin, never as a signer
+
+
+def _push_size(script, i):
+    """(payload length, header length) of the push at script[i], or (None, 0)."""
+    op = script[i]
+    if op < 0x4c:
+        return op, 1
+    if op == 0x4c:
+        return script[i + 1], 2
+    if op == 0x4d:
+        return int.from_bytes(script[i + 1:i + 3], 'little'), 3
+    if op == 0x4e:
+        return int.from_bytes(script[i + 1:i + 5], 'little'), 5
+    return None, 0
+
+
+def pq_pin_script(script):
+    """The RVN script a pin for this output pays, if the output pays an asset to a PQ key or script."""
+    s = bytes(script)
+    # Bare witness v2/v3 program followed by an asset payload
+    if len(s) > 34 and s[0] in (0x52, 0x53) and s[1] == 0x20 and s[34] == 0xc0:
+        return s[:34]
+    # Protected holder form: OP_1 <form> <holder id> DROP DROP OP_RVN_ASSET <payload> <program>
+    # (form 0x51 is a PQ key, 0x53 a PQ script; 0x54, a P2AH, needs no pin)
+    if len(s) > 26 and s[0] == 0x51 and s[1] in (0x51, 0x53) and s[2] == 20 \
+            and s[23:25] == b'\x75\x75' and s[25] == 0xc0:
+        size, header = _push_size(s, 26)
+        if size is not None and len(s) == 26 + header + size + 32:
+            return bytes([0x52 if s[1] == 0x51 else 0x53, 0x20]) + s[-32:]
+    return None
+
+
+def add_pq_pins(tx, fund_out=None):
+    """Give every PQ address tx pays an asset to a 1 sat pin, unless it has one already.
+
+    The pin goes just before an RVN output already paying that address, so that
+    output stays ordinary RVN, else just before the first asset output paying it
+    (an issue's asset outputs have to stay last). With fund_out (an output of tx)
+    the pins are paid out of it, otherwise out of the fee. Returns the count added."""
+    needed = []
+    for out in tx.vout:
+        pin = pq_pin_script(out.scriptPubKey)
+        if pin is not None and pin not in needed:
+            needed.append(pin)
+    added = 0
+    for pin in needed:
+        at = next((i for i, out in enumerate(tx.vout) if bytes(out.scriptPubKey) == pin), None)
+        if at is not None and tx.vout[at].nValue <= PIN_MAX:
+            continue
+        if at is None:
+            at = next(i for i, out in enumerate(tx.vout) if pq_pin_script(out.scriptPubKey) == pin)
+        tx.vout.insert(at, CTxOut(PIN_SAT, pin))
+        added += 1
+    if fund_out is not None:
+        fund_out.nValue -= added * PIN_SAT
+    return added
+
+
+def pin_hand_built_transactions(node):
+    """Make node.signrawtransaction add pins to an unsigned transaction before signing it."""
+    def signrawtransaction(hexstring, *args, **kwargs):
+        try:
+            tx = from_hex(CTransaction(), hexstring)
+            unsigned = tx.vin and all(len(txin.scriptSig) == 0 for txin in tx.vin) and tx.wit.is_null()
+        except Exception:
+            unsigned = False
+        if unsigned and add_pq_pins(tx):
+            hexstring = tx.serialize_without_witness().hex()
+        return TestNode.__getattr__(node, 'signrawtransaction')(hexstring, *args, **kwargs)
+    node.signrawtransaction = signrawtransaction
+
+
+def ordinary_coins(node, address, minconf=1):
+    """RVN coins at a PQ address that are not pins, so a hand-built spend can sign with them."""
+    return [c for c in node.listunspent(minconf, 9999999, [address])
+            if c['amount'] * 100000000 > PIN_MAX and 'asset' not in c]
 
 
 class Holder:
@@ -248,6 +336,8 @@ class MineableRulesTest(RavenTestFramework):
         coinbase.vin[0].scriptSig += push(struct.pack('<I', self.block_nonce))
         for out in outs:
             coinbase.vout.append(CTxOut(0, out) if isinstance(out, bytes) else CTxOut(out[1], out[0]))
+        # A claim paying a PQ holder pins it too, out of the block reward
+        add_pq_pins(coinbase, coinbase.vout[0])
         coinbase.rehash()
         block = create_block(int(parent, 16), coinbase, header['time'] + 1)
         block.nVersion = header['version']
@@ -327,9 +417,24 @@ class MineableRulesTest(RavenTestFramework):
         return self.holder_from('script', info['asset_destination'], info['address'])
 
     def p2ah_holder(self, auth_root):
-        """A P2AH authorized by the owner token of auth_root."""
-        info = self.nodes[0].addassetauthaddress(1, [auth_root.owner])
+        """A P2AH authorized by the owner token of auth_root.
+
+        Once P2AH and PQ assets are active the wallet builds a P2AH only over an
+        owner that traces back to a PQ-held owner placed with its pin. The
+        wallet's issue pins the token, and so does every hand-built move here.
+        """
+        node = self.nodes[0]
+        info = node.addassetauthaddress(1, [auth_root.owner])
         return self.holder_from('p2ah', info['address'], None, info['preimage'])
+
+    @staticmethod
+    def with_carrier(raw_hex, vault):
+        """Append OP_RETURN OP_4 <preimage>: a hand-built transaction placing an owner
+        token in a P2AH whose preimage isn't on chain yet must reveal it, so the
+        auth chain can be walked (the wallet appends this carrier itself)."""
+        tx = from_hex(CTransaction(), raw_hex)
+        tx.vout.append(CTxOut(0, bytes([0x6a, 0x54]) + push(bytes.fromhex(vault.preimage))))
+        return tx.serialize().hex()
 
     def coins_of(self, txid, name):
         tx = self.nodes[0].getrawtransaction(txid, True)
@@ -344,12 +449,12 @@ class MineableRulesTest(RavenTestFramework):
 
     def anchor_coin(self, holder):
         node = self.nodes[0]
-        coins = node.listunspent(0, 9999999, [holder.anchor])
+        coins = ordinary_coins(node, holder.anchor, 0)
         if coins:
             return coins[0]
         node.sendtoaddress(holder.anchor, 2)
         self.mine()
-        return node.listunspent(1, 9999999, [holder.anchor])[0]
+        return ordinary_coins(node, holder.anchor)[0]
 
     def fund_anchors(self, holder, count=3):
         """Several anchor coins, so a transaction and its unconfirmed child can each have one."""
@@ -358,7 +463,7 @@ class MineableRulesTest(RavenTestFramework):
         self.mine()
 
     def other_anchor(self, holder):
-        for coin in self.nodes[0].listunspent(1, 9999999, [holder.anchor]):
+        for coin in ordinary_coins(self.nodes[0], holder.anchor):
             if (coin['txid'], coin['vout']) != holder.last_anchor:
                 return coin
         raise AssertionError('no second anchor coin')
@@ -367,7 +472,10 @@ class MineableRulesTest(RavenTestFramework):
         node = self.nodes[0]
         for coin in sorted(node.listunspent(1), key=lambda c: c['amount']):
             outpoint = (coin['txid'], coin['vout'])
+            # Never a coin at a PQ program: the wallet's issue and transfer pay a pin to each
+            # PQ holder, and a pin can't be spent without its batch
             if coin['spendable'] and coin['amount'] >= need and coin['address'] not in self.anchors \
+                    and not coin['scriptPubKey'].startswith(('5220', '5320')) \
                     and outpoint not in self.reserved:
                 self.reserved.add(outpoint)
                 return coin
@@ -568,6 +676,8 @@ class MineableRulesTest(RavenTestFramework):
         self.failures, self.ran, self.anchors, self.after_maturity, self.reserved = [], [], set(), [], set()
         self.block_nonce = 0
         self.last_block = None
+        for peer in self.nodes:
+            pin_hand_built_transactions(peer)
 
         node = self.nodes[0]
         node.generate(1)
@@ -578,6 +688,9 @@ class MineableRulesTest(RavenTestFramework):
         self.mine()
         self.classical_root = Root('CLASSICROOT', ClassicalHolder(self.classical_dest),
                                    self.coins_of(classical_txid, 'CLASSICROOT!')[0])
+        # A classical owner token can't sign for a P2AH once P2AH and PQ assets are
+        # active, so the wallet builds the classical root's fund address while it still may
+        classical_fund = node.addassetauthaddress(1, ['CLASSICROOT!'])
         self.mine(299)
         # A real asset, only so that createrawtransaction will show each holder's script form
         self.template_name = 'TEMPLATE'
@@ -585,6 +698,8 @@ class MineableRulesTest(RavenTestFramework):
         node.issue(self.template_name, 1000, holder)
         self.mine()
         self.miner = self.key_holder()
+        self.classical_fund_holder = self.holder_from('p2ah', classical_fund['address'], None, classical_fund['preimage'])
+        assert_equal(self.classical_fund_holder.program, fund_program('CLASSICROOT'))
         self.test_before_activation()
 
         for _ in range(12):
@@ -687,8 +802,11 @@ class MineableRulesTest(RavenTestFramework):
         # The floor, a period under it, a period over it
         assert_equal(node.issuemineabletestrun('BND', 500, 1)['cost'], Decimal(500))
         assert 'fund_address' not in node.issuemineabletestrun('BND', 500, 1)
-        assert_equal(node.issuemineabletestrun('BND', 500, 10, 10, 1)['fund_address'],
-                     node.createassetauthaddress(1, ['BND!'])['address'])
+        # Nobody holds BND!, so the wallet won't build a P2AH over it after activation;
+        # the fund address must still be the one consensus derives.
+        fund_address = node.issuemineabletestrun('BND', 500, 10, 10, 1)['fund_address']
+        assert_equal(node.validateaddress(fund_address)['scriptPubKey'], '5420' + fund_program('BND').hex())
+        assert_raises_rpc_error(-8, 'does not trace back to a PQ-anchored owner', node.createassetauthaddress, 1, ['BND!'])
         assert_equal(node.issuemineabletestrun('BND', 499, 1)['cost'], Decimal(500))
         assert_equal(node.issuemineabletestrun('BND', 501, 1)['cost'], Decimal(501))
         assert_equal(node.issuemineabletestrun('BND', Decimal('21.47483647'), Decimal('0.00000001'), 1, 0, 8)['cost'],
@@ -1849,7 +1967,7 @@ class MineableRulesTest(RavenTestFramework):
         name = '&' + root.name
         zero = rvnm_payload(root.name, 10 * COIN, COIN, 4, allow_ext=True, max_total=20 * COIN)
         funded = rvnm_payload(root.name, 10 * COIN, COIN, 4, fund=COIN // 4, units=2, allow_ext=True, max_total=20 * COIN)
-        fund_holder = self.fund_holder_of(root)
+        fund_holder = self.classical_fund_holder
         self.refuse_tx('classical token, no fund share', 'owner-not-protected',
                        self.owner_tx(root, b'M', zero, 500 * COIN, new_owner=new_owner), severity='CRITICAL')
         self.refuse_tx('classical token, with a fund share', 'owner-not-protected',
@@ -1898,11 +2016,11 @@ class MineableRulesTest(RavenTestFramework):
         vault = self.p2ah_holder(auth)
         anchor = self.anchor_coin(root.holder)
         fee = self.fee_coin(Decimal(1))
-        signed = node.signrawtransaction(node.createrawtransaction(
+        signed = node.signrawtransaction(self.with_carrier(node.createrawtransaction(
             [{'txid': root.coin[0], 'vout': root.coin[1]}, {'txid': anchor['txid'], 'vout': anchor['vout']},
              {'txid': fee['txid'], 'vout': fee['vout']}],
             {vault.dest: {'transfer': {root.owner: 1}}, anchor['address']: anchor['amount'],
-             node.getnewaddress(): fee['amount'] - Decimal('0.1')}))
+             node.getnewaddress(): fee['amount'] - Decimal('0.1')}), vault))
         assert signed['complete'], signed
         self.commit(root, signed['hex'])
         root.holder = vault
@@ -1998,7 +2116,7 @@ class MineableRulesTest(RavenTestFramework):
              {'txid': fee['txid'], 'vout': fee['vout']}],
             {vault.dest: {'transfer': {root.owner: 1}}, anchor['address']: anchor['amount'],
              node.getnewaddress(): fee['amount'] - Decimal('0.1')})
-        signed = node.signrawtransaction(raw)
+        signed = node.signrawtransaction(self.with_carrier(raw, vault))
         assert signed['complete'], signed
         txid = node.sendrawtransaction(signed['hex'])
         root.coin = self.coins_of(txid, root.owner)[0]

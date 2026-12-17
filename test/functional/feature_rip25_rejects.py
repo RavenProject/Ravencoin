@@ -165,19 +165,73 @@ def out(value, script):
     return CTxOut(int(value), script)
 
 
-def tx_of(vin, vout, witnesses=None):
+PIN = 1  # the wallet's default pin, exempt from the dust rule
+
+
+def pq_asset_program(script):
+    """(version, program) of an asset output held at a PQ key (v2) or script (v3), the
+    form consensus pins (GetPQAssetProgramVersion), else None."""
+    script = bytes(script)
+    if not (len(script) >= 26 + 1 + 4 + 32 and script[0] == OP_1 and script[1] in (OP_1, OP_3) and
+            script[2] == 20 and script[23] == OP_DROP and script[24] == OP_DROP and script[25] == OP_RVN_ASSET):
+        return None
+    start, size = 27, script[26]
+    if size == 0x4c:
+        start, size = 28, script[27]
+    if size < 4 or size > 0xff or start + size + 32 != len(script) or script[start:start + 3] != b'rvn':
+        return None
+    return (2 if script[1] == OP_1 else 3), script[-32:]
+
+
+def pq_pin_scripts(vouts):
+    """Native scripts of the PQ programs these outputs pay an asset to and no RVN yet."""
+    native = {bytes(v.scriptPubKey) for v in vouts}
+    pins = []
+    for v in vouts:
+        held = pq_asset_program(v.scriptPubKey)
+        if held:
+            pin = bytes([OP_2 if held[0] == 2 else OP_3, 32]) + held[1]
+            if pin not in native and pin not in pins:
+                pins.append(pin)
+    return pins
+
+
+def asset_kind(script):
+    """The payload type byte of an asset output (b'q' issue, b'r' reissue, b'o' owner, b't' transfer...)."""
+    script = bytes(script)
+    at = script.find(bytes([OP_RVN_ASSET]))
+    mark = script.find(b'rvn', at) if at >= 0 else -1
+    return script[mark + 3:mark + 4] if mark >= 0 else b''
+
+
+def add_pins(vouts, take_from=None):
+    """Add the pin every PQ asset destination needs (bad-pq-pin-missing otherwise).
+    Pins go after the given outputs, so their indexes stay, except in an issue or
+    reissue, whose asset outputs must come last: there they go before the first asset.
+    take_from: an output that pays for the pins, else the fee does."""
+    pins = [CTxOut(PIN, pin) for pin in pq_pin_scripts(vouts)]
+    if take_from is not None:
+        take_from.nValue -= PIN * len(pins)
+    vouts = list(vouts)
+    if pins and any(asset_kind(v.scriptPubKey) in (b'q', b'r', b'o') for v in vouts):
+        first = next(n for n, v in enumerate(vouts) if asset_kind(v.scriptPubKey))
+        return vouts[:first] + pins + vouts[first:]
+    return vouts + pins
+
+
+def tx_of(vin, vout, witnesses=None, pins=True):
     tx = CTransaction()
     tx.vin = [CTxIn(COutPoint(int(p['txid'], 16), p['vout']), p.get('scriptSig', b''), 0xffffffff) for p in vin]
-    tx.vout = list(vout)
+    tx.vout = add_pins(vout) if pins and vin else list(vout)
     if witnesses:
         tx.wit.vtxinwit = list(witnesses)
     tx.rehash()
     return tx
 
 
-def unsigned_tx(coin, vouts):
+def unsigned_tx(coin, vouts, pins=True):
     """A transaction over a real coin, unsigned: every check it's used for runs before scripts."""
-    return tx_of([coin], vouts)
+    return tx_of([coin], vouts, pins=pins)
 
 
 class RejectsTest(RavenTestFramework):
@@ -226,13 +280,16 @@ class RejectsTest(RavenTestFramework):
             match = re.match(r'^\d+: (.*)$', message, re.S)
             return match.group(1) if match else message
 
-    def new_block(self, txs=(), cb_outs=(), mutate_cb=None, commitment=True, prev=None):
+    def new_block(self, txs=(), cb_outs=(), mutate_cb=None, commitment=True, prev=None, pins=True):
         node = self.node
         parent = prev or node.getbestblockhash()
         header = node.getblockheader(parent)
         self.block_nonce += 1
         coinbase = create_coinbase(header['height'] + 1)
         coinbase.vout.extend(cb_outs)
+        if pins:
+            # Coinbase asset outputs at a PQ address need their pin too, paid from the subsidy
+            coinbase.vout = add_pins(coinbase.vout, take_from=coinbase.vout[0])
         if mutate_cb:
             mutate_cb(coinbase)
         coinbase.rehash()
@@ -322,6 +379,7 @@ class RejectsTest(RavenTestFramework):
         raise AssertionError('no coin of %s RVN' % need)
 
     def sign(self, tx):
+        tx.vout = add_pins(tx.vout)
         signed = self.node.signrawtransaction(tx.serialize_with_witness().hex())
         assert signed['complete'], str(signed.get('errors'))
         result = from_hex(CTransaction(), signed['hex'])
@@ -376,7 +434,7 @@ class RejectsTest(RavenTestFramework):
                      self.test_null_asset_structure,
                      self.test_witness_v2_errors, self.test_witness_v3_errors,
                      self.test_witness_v3_limits, self.test_policy_only_script_rules,
-                     self.test_witness_v4_program, self.test_short_p2ah_shaped_coin,
+                     self.test_witness_v4_program, self.test_short_p2ah_shaped_coin, self.test_pq_pins,
                      self.test_mineable_before_activation, self.test_mempool_rejected_tag_stays):
             self.guarded(case)
 
@@ -615,8 +673,10 @@ class RejectsTest(RavenTestFramework):
             ('reissue-with-owner-token', 'bad-txns-failed-reissue-asset-formatting-check',
              [change, burn(BURN_REISSUE_ADDRESS, 100), moved('ROOT!'), owner_token('ROOT2!'), reissue()]),
         )
+        # Output-count rules run before the pin rule, and a pin would change the count
+        counted = ('qualifier-one-output', 'reissue-few-outputs')
         for name, reason, vouts in cases:
-            self.refused(name, unsigned_tx(coin, vouts), reason)
+            self.refused(name, unsigned_tx(coin, vouts, pins=name not in counted), reason)
 
         def issue_of(asset):
             return [change, burn(BURN_ISSUE_ADDRESS, 500), owner_token('NEWA!'), asset]
@@ -877,6 +937,60 @@ class RejectsTest(RavenTestFramework):
         self.log.info('Witness v4: only the program length reaches the interpreter')
         short = self.pay([out(COIN, bytes([OP_4, 20]) + bytes([1]) * 20)])[0]
         self.script_refused('v4-wrong-length', self.spend(short, [b'\x01']), 'Witness program has incorrect length')
+
+    def test_pq_pins(self):
+        self.log.info('PQ pins: an asset paid to a PQ address needs RVN there, and a pin leaves with its batch')
+        node = self.node
+        miner = self.script_of(node.getnewpqaddress())[2:]
+        claim = out(0, protected_script(2, miner, transfer_payload('ROOT', COIN)))
+        self.block_refused('pin-missing-coinbase', 'bad-pq-pin-missing', cb_outs=[claim], pins=False)
+
+        # A wallet issue to a PQ holder carries a 1 sat pin, linked to the asset and owner token
+        holder = node.getnewpqassetaddress()
+        pq = holder.split('|')[1]
+        txid = node.issue('PINNED', 10, holder)[0]
+        self.mine()
+        decoded = node.getrawtransaction(txid, True)
+        pin = next(o for o in decoded['vout']
+                   if pq in o['scriptPubKey'].get('addresses', []) and 'asset' not in o['scriptPubKey'])
+        assert int(Decimal(str(pin['value'])) * COIN) == PIN, pin
+        batch = {o['scriptPubKey']['asset']['name']: {'txid': txid, 'vout': o['n']} for o in decoded['vout']
+                 if 'asset' in o['scriptPubKey']}
+        assert sorted(batch) == ['PINNED', 'PINNED!'], batch
+        pin_coin = {'txid': txid, 'vout': pin['n']}
+        fee_coin = self.next_coin(1)
+        rest = out(int(fee_coin['amount'] * COIN) - int(FEE * COIN), self.wallet_script())
+
+        # Signed by the wallet, so a block reaches the pin rule (it runs after the scripts there)
+        self.refused('pin-spent-without-batch', self.sign(tx_of([pin_coin, fee_coin], [rest])), 'bad-pq-pin-spend')
+        elsewhere = sha256(b'pin elsewhere')
+        moved = out(0, protected_script(2, elsewhere, transfer_payload('PINNED', 10 * COIN)))
+        self.refused('pin-spent-with-part-of-batch',
+                     self.sign(tx_of([pin_coin, fee_coin, batch['PINNED']], [rest, moved])), 'bad-pq-pin-spend')
+
+        everything = [pin_coin, fee_coin, batch['PINNED'], batch['PINNED!']]
+        for version in (2, 3):
+            assets = [out(0, protected_script(version, elsewhere, transfer_payload('PINNED', 10 * COIN))),
+                      out(0, protected_script(version, elsewhere, transfer_payload('PINNED!', COIN)))]
+            unpinned = tx_of(everything, [rest] + assets, pins=False)
+            unpinned.vout[0].nValue -= PIN  # the same fee as the pinned control below
+            self.refused('pin-missing-v%d' % version, self.sign_unchanged(unpinned), 'bad-pq-pin-missing')
+            # RVN to the same program under the other witness version is not its pin
+            other = bytes([OP_3 if version == 2 else OP_2, 32]) + elsewhere
+            self.refused('pin-other-version-v%d' % version,
+                         self.sign_unchanged(tx_of(everything, [rest] + assets + [out(PIN, other)], pins=False)),
+                         'bad-pq-pin-missing')
+        # Control: the whole batch with its pin may go, re-pinned at the destination
+        self.accepted('pin-with-whole-batch', self.sign(tx_of(everything, [rest] + assets)))
+        self.mine()
+
+    def sign_unchanged(self, tx):
+        """sign() without adding pins."""
+        signed = self.node.signrawtransaction(tx.serialize_with_witness().hex())
+        assert signed['complete'], str(signed.get('errors'))
+        result = from_hex(CTransaction(), signed['hex'])
+        result.rehash()
+        return result
 
     def test_short_p2ah_shaped_coin(self):
         self.log.info('A short script shaped like a P2AH-held asset')
