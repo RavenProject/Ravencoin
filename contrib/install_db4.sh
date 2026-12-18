@@ -21,6 +21,14 @@ expand_path() {
 }
 
 BDB_PREFIX="$(expand_path ${1})/db4"; shift;
+# FINDING-168: the same full-page clearing patch that depends applies. Without
+# it, Raven Core refuses encryptwallet.
+DEPENDS_DIR="$(expand_path "$(dirname "${0}")/../depends")"
+CLEAR_PAGES_PATCH="${DEPENDS_DIR}/patches/bdb/clear_new_pages.patch"
+if [ ! -f "${CLEAR_PAGES_PATCH}" ]; then
+  echo "Cannot find ${CLEAR_PAGES_PATCH}; run this script from a Ravencoin source tree."
+  exit 1
+fi
 BDB_VERSION='db-4.8.30.NC'
 BDB_HASH='12edc0df75bf9abd7f82f821795bcee50f42cb2e5f76a6a281b85732798364ef'
 BDB_URL="https://download.oracle.com/berkeley-db/${BDB_VERSION}.tar.gz"
@@ -218,19 +226,46 @@ index f3922e0..e40fcdf 100644
  			MEMBAR_EXIT();
 EOF
 
+# Clear every new database page in full, so deleted plaintext keys cannot
+# survive in page slack after encryptwallet (FINDING-168).
+patch -p1 < "${CLEAR_PAGES_PATCH}"
+
 # The packaged config.guess and config.sub are ancient (2009) and can cause build issues.
 # Replace them with modern versions.
 # See https://github.com/bitcoin/bitcoin/issues/16064
-CONFIG_GUESS_URL='https://gitweb.git.savannah.gnu.org/gitweb/?p=config.git;a=blob_plain;f=config.guess;hb=55eaf3e779455c4e5cc9f82efb5278be8f8f900b'
+CONFIG_COMMIT='55eaf3e779455c4e5cc9f82efb5278be8f8f900b'
 CONFIG_GUESS_HASH='2d1ff7bca773d2ec3c6217118129220fa72d8adda67c7d2bf79994b3129232c1'
-CONFIG_SUB_URL='https://gitweb.git.savannah.gnu.org/gitweb/?p=config.git;a=blob_plain;f=config.sub;hb=55eaf3e779455c4e5cc9f82efb5278be8f8f900b'
 CONFIG_SUB_HASH='3a4befde9bcdf0fdb2763fc1bfa74e8696df94e1ad7aac8042d133c8ff1d2e32'
 
-rm -f "dist/config.guess"
-rm -f "dist/config.sub"
+# Args: <file name> <sha256_hash>
+# Savannah moves and often answers 404 or 502, so try each of its endpoints a few
+# times. Every download must still match the pinned hash. If none does, use the
+# copy that depends uses for the same purpose.
+fetch_config_file() {
+  for attempt in 1 2 3; do
+    for url in \
+      "https://git.savannah.gnu.org/cgit/config.git/plain/${1}?id=${CONFIG_COMMIT}" \
+      "https://cgit.git.savannah.gnu.org/cgit/config.git/plain/${1}?id=${CONFIG_COMMIT}" \
+      "https://gitweb.git.savannah.gnu.org/gitweb/?p=config.git;a=blob_plain;f=${1};hb=${CONFIG_COMMIT}"; do
+      rm -f "dist/${1}"
+      if check_exists curl; then
+        curl --fail --silent --show-error --location --max-time 60 "${url}" -o "dist/${1}" || continue
+      else
+        wget --quiet --timeout=60 "${url}" -O "dist/${1}" || continue
+      fi
+      if sha256_check "${2}" "dist/${1}"; then
+        return 0
+      fi
+    done
+    sleep $((attempt * 5))
+  done
+  echo "WARNING: could not download ${1} at ${CONFIG_COMMIT}; using ${DEPENDS_DIR}/${1} instead."
+  cp -f "${DEPENDS_DIR}/${1}" "dist/${1}"
+}
 
-http_get "${CONFIG_GUESS_URL}" dist/config.guess "${CONFIG_GUESS_HASH}"
-http_get "${CONFIG_SUB_URL}" dist/config.sub "${CONFIG_SUB_HASH}"
+fetch_config_file config.guess "${CONFIG_GUESS_HASH}"
+fetch_config_file config.sub "${CONFIG_SUB_HASH}"
+chmod +x dist/config.guess dist/config.sub
 
 cd build_unix/
 
@@ -241,7 +276,7 @@ cd build_unix/
 make install
 
 echo
-echo "db4 build complete."
+echo "db4 build complete (with the full-page clearing patch)."
 echo
 # shellcheck disable=SC2016
 echo 'When compiling Ravencoin, run `./configure` in the following way:'

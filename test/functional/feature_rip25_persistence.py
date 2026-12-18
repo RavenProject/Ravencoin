@@ -1168,18 +1168,41 @@ class RIP25PersistenceTest(RavenTestFramework):
             thread.start()
             return thread
 
+        total = self.tip_height - self.first_form_height + 1
+
+        def back_to_tip():
+            """After a kill that missed: a clean index at the full tip, nothing in the mempool."""
+            self.start_node(0, FULL_ARGS + ['-reindex'])
+            self.wait_for_tip(self.node)
+            wait_until(lambda: self.node.getmempoolinfo()['size'] == 0, timeout=120, err_msg='mempool did not drain')
+
+        def kill_inside(call, delay, restore):
+            """Kill node 0 while call(block) moves the tip. Speed differs per machine, so when the kill
+            lands before the reorg starts or after it ends, restore the start state and retry with a
+            longer or shorter delay. Returns the blocks moved before the last kill."""
+            moved = 0
+            for _ in range(6):
+                node = self.node
+                # invalidateblock and reconsiderblock hold cs_main, so RPC can't watch them. Time the kill,
+                # and read how far the reorg got from the log.
+                offset = self.log_size(node)
+                thread = background(getattr(node, call), block)
+                time.sleep(delay)
+                self.kill(0)
+                thread.join()
+                moved = self.tips_logged(node, offset)
+                self.log.info('  %s: moved %d of %d blocks before the kill (delay %.3fs)', call, moved, total, delay)
+                if 0 < moved < total:
+                    break
+                restore()
+                delay = delay / 2.5 if moved >= total else delay * 1.6
+            return moved
+
         self.log.info('Killing during the disconnect side')
         self.node_restart(0, FULL_ARGS)
-        node = self.node
-        # invalidateblock holds cs_main, so RPC can't watch it. Time it, and read how far it got from the log.
-        offset = self.log_size(node)
-        thread = background(node.invalidateblock, block)
-        time.sleep(0.1)  # disconnecting is fast: all 315 blocks go in well under 0.4s
-        self.kill(0)
-        thread.join()
-        moved = self.tips_logged(node, offset)
-        self.log.info('  disconnected %d of %d blocks before the kill', moved, self.tip_height - self.first_form_height + 1)
-        self.check('kill_landed_inside_disconnect', 0 < moved < self.tip_height - self.first_form_height + 1,
+        # disconnecting is fast: all 315 blocks go in well under 0.4s
+        moved = kill_inside('invalidateblock', 0.1, back_to_tip)
+        self.check('kill_landed_inside_disconnect', 0 < moved < total,
                    'moved %d blocks, so the kill missed the reorg' % moved)
         self.start_node(0, FULL_ARGS)
         node = self.node
@@ -1200,14 +1223,14 @@ class RIP25PersistenceTest(RavenTestFramework):
         self.log.info('Killing during the connect side')
         node.invalidateblock(block)
         assert_equal(node.getblockcount(), self.first_form_height - 1)
-        offset = self.log_size(node)
-        thread = background(node.reconsiderblock, block)
-        time.sleep(0.4)
-        self.kill(0)
-        thread.join()
-        moved = self.tips_logged(node, offset)
-        self.log.info('  connected %d of %d blocks before the kill', moved, self.tip_height - self.first_form_height + 1)
-        self.check('kill_landed_inside_connect', 0 < moved < self.tip_height - self.first_form_height + 1,
+
+        def back_to_invalidated():
+            back_to_tip()
+            self.node.invalidateblock(block)
+            assert_equal(self.node.getblockcount(), self.first_form_height - 1)
+
+        moved = kill_inside('reconsiderblock', 0.4, back_to_invalidated)
+        self.check('kill_landed_inside_connect', 0 < moved < total,
                    'moved %d blocks, so the kill missed the reorg' % moved)
         self.start_node(0, FULL_ARGS)
         node = self.node
