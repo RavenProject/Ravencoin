@@ -6,6 +6,8 @@
 
 #include "sigcache.h"
 
+#include "crypto/mldsa.h"
+
 #include "memusage.h"
 #include "pubkey.h"
 #include "random.h"
@@ -40,6 +42,17 @@ public:
     ComputeEntry(uint256& entry, const uint256 &hash, const std::vector<unsigned char>& vchSig, const CPubKey& pubkey)
     {
         CSHA256().Write(nonce.begin(), 32).Write(hash.begin(), 32).Write(&pubkey[0], pubkey.size()).Write(&vchSig[0], vchSig.size()).Finalize(entry.begin());
+    }
+
+    void
+    ComputePQEntry(uint256& entry, const uint256& hash, const unsigned char* pSig, const unsigned char* pPubKey,
+                   const Consensus::PQSignatureContext& context)
+    {
+        CSHA256().Write(nonce.begin(), 32).Write(hash.begin(), 32)
+                 .Write(context.data(), context.size())
+                 .Write(pPubKey, mldsa::PUBLICKEY_BYTES)
+                 .Write(pSig, mldsa::SIGNATURE_BYTES)
+                 .Finalize(entry.begin());
     }
 
     bool
@@ -79,6 +92,19 @@ void InitSignatureCache()
     size_t nElems = signatureCache.setup_bytes(nMaxCacheSize);
     LogPrintf("Using %zu MiB out of %zu/2 requested for signature cache, able to store %zu elements\n",
             (nElems*sizeof(uint256)) >>20, (nMaxCacheSize*2)>>20, nElems);
+}
+
+bool CachingTransactionSignatureChecker::VerifyPQSignature(const unsigned char* pSig, const unsigned char* pPubKey, const uint256& sighash) const
+{
+    uint256 entry;
+    signatureCache.ComputePQEntry(entry, sighash, pSig, pPubKey, GetPQSignatureContext());
+    if (signatureCache.Get(entry, !store))
+        return true;
+    if (!TransactionSignatureChecker::VerifyPQSignature(pSig, pPubKey, sighash))
+        return false;
+    if (store)
+        signatureCache.Set(entry);
+    return true;
 }
 
 bool CachingTransactionSignatureChecker::VerifySignature(const std::vector<unsigned char>& vchSig, const CPubKey& pubkey, const uint256& sighash) const

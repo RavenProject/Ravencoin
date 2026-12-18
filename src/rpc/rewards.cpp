@@ -77,7 +77,7 @@ UniValue requestsnapshot(const JSONRPCRequest& request) {
 
                 "\nArguments:\n"
                 "1. \"asset_name\"              (string, required) The asset name for which the snapshot will be taken\n"
-                "2. \"block_height\"            (number, required) The block height at which the snapshot will be take\n"
+                "2. \"block_height\"            (number, required) The block height at which the snapshot will be taken\n"
 
                 "\nResult:\n"
                 "{\n"
@@ -103,7 +103,7 @@ UniValue requestsnapshot(const JSONRPCRequest& request) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid asset_name: Please use a valid asset name"));
 
     if (ownershipAssetType == AssetType::UNIQUE || ownershipAssetType == AssetType::OWNER || ownershipAssetType == AssetType::MSGCHANNEL)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid asset_name: OWNER, UNQIUE, MSGCHANNEL assets are not allowed for this call"));
+        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid asset_name: OWNER, UNIQUE, MSGCHANNEL assets are not allowed for this call"));
 
     auto currentActiveAssetCache = GetCurrentAssetCache();
     if (!currentActiveAssetCache)
@@ -246,7 +246,7 @@ UniValue cancelsnapshotrequest(const JSONRPCRequest& request) {
 
                 "\nArguments:\n"
                 "1. \"asset_name\"              (string, required) The asset name for which the snapshot will be taken\n"
-                "2. \"block_height\"            (number, required) The block height at which the snapshot will be take\n"
+                "2. \"block_height\"            (number, required) The block height at which the snapshot will be taken\n"
 
                 "\nResult:\n"
                 "{\n"
@@ -296,7 +296,7 @@ UniValue distributereward(const JSONRPCRequest& request) {
                 "2. \"snapshot_height\"            (number, required) The block height of the ownership snapshot\n"
                 "3. \"distribution_asset_name\"    (string, required) The name of the asset that will be distributed, or RVN\n"
                 "4. \"gross_distribution_amount\"  (number, required) The amount of the distribution asset that will be split amongst all owners\n"
-                "5. \"exception_addresses\"        (string, optional) Ownership addresses that should be excluded\n"
+                "5. \"exception_addresses\"        (string, optional) Comma separated holders that should be excluded, each as a holder ID, address, PQ address or asset descriptor\n"
                 "6. \"change_address\"             (string, optional) If the rewards can't be fully distributed. The change will be sent to this address\n"
 
                 "\nResult:\n"
@@ -351,6 +351,11 @@ UniValue distributereward(const JSONRPCRequest& request) {
         exception_addresses = request.params[4].get_str();
 
         //LogPrint(BCLog::REWARDS, "Excluding \"%s\"\n", exception_addresses.c_str());
+
+        std::set<std::string> exception_ids;
+        std::string exception_error;
+        if (!ParseRewardExceptions(exception_addresses, exception_ids, exception_error))
+            throw JSONRPCError(RPC_INVALID_PARAMETER, exception_error);
     }
 
     std::string change_address = "";
@@ -367,7 +372,7 @@ UniValue distributereward(const JSONRPCRequest& request) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid asset_name: Please use a valid asset name"));
 
     if (ownershipAssetType == AssetType::UNIQUE || ownershipAssetType == AssetType::OWNER || ownershipAssetType == AssetType::MSGCHANNEL)
-        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid asset_name: OWNER, UNQIUE, MSGCHANNEL assets are not allowed for this call"));
+        throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid asset_name: OWNER, UNIQUE, MSGCHANNEL assets are not allowed for this call"));
 
     if (snapshot_height > chainActive.Height()) {
         throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid snapshot_height: block height should be less than or equal to the current active chain height"));
@@ -378,10 +383,10 @@ UniValue distributereward(const JSONRPCRequest& request) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid distribution_asset_name: Please use a valid asset name"));
 
         if (distributionAssetType == AssetType::UNIQUE || distributionAssetType == AssetType::OWNER || distributionAssetType == AssetType::MSGCHANNEL)
-            throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid distribution_asset_name: OWNER, UNQIUE, MSGCHANNEL assets are not allowed for this call"));
+            throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid distribution_asset_name: OWNER, UNIQUE, MSGCHANNEL assets are not allowed for this call"));
 
         std::pair<int, std::string> errorPair;
-        if (!VerifyWalletHasAsset(distribution_asset_name + OWNER_TAG, errorPair))
+        if (!VerifyWalletHasAsset(walletPtr, distribution_asset_name + OWNER_TAG, errorPair))
             throw JSONRPCError(RPC_INVALID_REQUEST, std::string("Wallet doesn't have the ownership token(!) for the distribution asset"));
     }
 
@@ -409,7 +414,7 @@ UniValue distributereward(const JSONRPCRequest& request) {
         throw JSONRPCError(RPC_INVALID_REQUEST, std::string("Snapshot request not found"));
 
     CRewardSnapshot distribRewardSnapshotData(asset_name, distribution_asset_name, exception_addresses, distribution_amount, snapshot_height);
-    if (!AddDistributeRewardSnapshot(distribRewardSnapshotData))
+    if (!AddDistributeRewardSnapshot(walletPtr, distribRewardSnapshotData))
         throw JSONRPCError(RPC_INVALID_REQUEST, std::string("Distribution of reward has already be created. You must remove the distribution before creating another one"));
 
     // Trigger the distribution
@@ -429,7 +434,16 @@ UniValue getdistributestatus(const JSONRPCRequest& request) {
                 "2. \"snapshot_height\"            (number, required) The block height of the ownership snapshot\n"
                 "3. \"distribution_asset_name\"    (string, required) The name of the asset that will be distributed, or RVN\n"
                 "4. \"gross_distribution_amount\"  (number, required) The amount of the distribution asset that will be split amongst all owners\n"
-                "5. \"exception_addresses\"        (string, optional) Ownership addresses that should be excluded\n"
+                "5. \"exception_addresses\"        (string, optional) The exclusion list, exactly as given to distributereward\n"
+
+                "\nResult:\n"
+                "{\n"
+                "  \"Status\": n,               (number) 1 sending, 2 every transaction confirmed, 3 low funds, 4 fee too high for the funds, 5 low asset funds,\n"
+                "                               6 a transaction is neither confirmed nor in the mempool (clears if it confirms), 7 network error,\n"
+                "                               8 failed to create a transaction, 9 failed to commit, 10 the snapshot changed, 11 nobody to pay, 0 error\n"
+                "  \"Skipped Dust\": [...],      (array) {address, amount} of each share under the dust limit: not sent, the value stays with the distributor\n"
+                "  \"Withheld\": [...],          (array) {address, amount} of each holder without a provable destination: not sent, the value stays with the distributor\n"
+                "}\n"
 
                 "\nExamples:\n"
                 + HelpExampleCli("getdistributestatus", "\"TRONCO\" 12345 \"RVN\" 1000")
@@ -475,6 +489,27 @@ UniValue getdistributestatus(const JSONRPCRequest& request) {
     responseObj.push_back(std::make_pair("Distribution Amount", ValueFromAmount(temp.nDistributionAmount)));
     responseObj.push_back(std::make_pair("Status", temp.nStatus));
 
+    // After a changed snapshot these wouldn't describe what the distribution was for
+    if (temp.nStatus != CRewardSnapshot::INVALIDATED_SNAPSHOT) {
+        LOCK(cs_main);
+        std::vector<OwnerAndAmount> dust;
+        std::vector<OwnerAndAmount> withheld;
+        if (pAssetSnapshotDb && GetRewardSkippedShares(temp, dust, withheld)) {
+            const auto toArray = [](const std::vector<OwnerAndAmount>& shares) {
+                UniValue array(UniValue::VARR);
+                for (const OwnerAndAmount& share : shares) {
+                    UniValue entry(UniValue::VOBJ);
+                    entry.push_back(Pair("address", share.address));
+                    entry.push_back(Pair("amount", ValueFromAmount(share.amount)));
+                    array.push_back(entry);
+                }
+                return array;
+            };
+            responseObj.push_back(std::make_pair("Skipped Dust", toArray(dust)));
+            responseObj.push_back(std::make_pair("Withheld", toArray(withheld)));
+        }
+    }
+
     return responseObj;
 }
 #endif
@@ -499,5 +534,3 @@ void RegisterRewardsRPCCommands(CRPCTable &t)
     for (unsigned int vcidx = 0; vcidx < ARRAYLEN(commands); vcidx++)
         t.appendCommand(commands[vcidx].name, &commands[vcidx]);
 }
-
-

@@ -262,11 +262,41 @@ void ScriptPubKeyToUniv(const CScript& scriptPubKey,
 
         out.pushKV("asset_data", assetInfo);
     }
+
+    // Pay-to-asset-hash (P2AH): show the 32-byte commitment for native
+    // witness-v4 P2AH outputs and for assets held by a P2AH
+    if (scriptPubKey.IsPayToAssetAuthHash() || scriptPubKey.IsP2AHHeldAssetScript()) {
+        UniValue authInfo(UniValue::VOBJ);
+        uint256 hash;
+        if (AssetAuthHashFromScript(scriptPubKey, hash)) {
+            authInfo.pushKV("hash", hash.GetHex());
+            authInfo.pushKV("address", EncodeDestination(CAssetAuthID(hash)));
+        }
+        out.pushKV("assetauth", authInfo);
+    }
      /** RVN END */
 
+    // RIP-25: ExtractDestinations gives a protected asset output's 20-byte holder
+    // ID as a P2PKH address. No key exists for it and RVN paid to it is lost, so
+    // show the real holder here and keep the ID, which tags, freezes and snapshots
+    // use, as holder_id.
+    uint256 holderProgram;
+    int nHolderVersion = 0;
+    std::string holder;
+    const CKeyID* holderID = addresses.size() == 1 ? boost::get<CKeyID>(&addresses[0]) : nullptr;
+    if (holderID && GetPQAssetProgramVersion(scriptPubKey, holderProgram, nHolderVersion) && nHolderVersion >= 2 &&
+        *holderID == CKeyID(Hash160(holderProgram.begin(), holderProgram.end()))) {
+        holder = EncodeProtectedAssetDestination(nHolderVersion, holderProgram);
+    }
+
     UniValue a(UniValue::VARR);
-    for (const CTxDestination& addr : addresses) {
-        a.push_back(EncodeDestination(addr));
+    if (!holder.empty()) {
+        a.push_back(holder);
+        out.pushKV("holder_id", EncodeDestination(addresses[0]));
+    } else {
+        for (const CTxDestination& addr : addresses) {
+            a.push_back(EncodeDestination(addr));
+        }
     }
     out.pushKV("addresses", a);
 }
@@ -300,6 +330,39 @@ void TxToUniv(const CTransaction& tx, const uint256& hashBlock, UniValue& entry,
                 }
                 in.pushKV("txinwitness", txinwitness);
             }
+
+            /** RVN START */
+            // Pay-to-asset-hash (P2AH): if the scriptSig decodes as a P2AH preimage, show its contents
+            {
+                CAssetAuthPreimage preimage;
+                if (AssetAuthPreimageFromScriptSig(txin.scriptSig, preimage)) {
+                    UniValue p(UniValue::VOBJ);
+                    p.pushKV("nrequired", preimage.nRequired);
+                    p.pushKV("total", (int)preimage.vOwnerAssetNames.size());
+                    UniValue assets(UniValue::VARR);
+                    for (const std::string& name : preimage.vOwnerAssetNames)
+                        assets.push_back(name);
+                    p.pushKV("owner_assets", assets);
+                    p.pushKV("hash", preimage.GetHash().GetHex());
+                    in.pushKV("assetAuthPreimage", p);
+                } else if (txin.scriptWitness.stack.size() == 1) {
+                    // Native witness-v4 P2AH keeps the preimage as its only witness item
+                    std::string strIgnored;
+                    const std::vector<unsigned char> vchItem(txin.scriptWitness.stack[0]);
+                    if (AssetAuthPreimageStrictFromRaw(vchItem, preimage, strIgnored)) {
+                        UniValue p(UniValue::VOBJ);
+                        p.pushKV("nrequired", preimage.nRequired);
+                        p.pushKV("total", (int)preimage.vOwnerAssetNames.size());
+                        UniValue assets(UniValue::VARR);
+                        for (const std::string& name : preimage.vOwnerAssetNames)
+                            assets.push_back(name);
+                        p.pushKV("owner_assets", assets);
+                        p.pushKV("hash", preimage.GetHash().GetHex());
+                        in.pushKV("assetAuthPreimage", p);
+                    }
+                }
+            }
+            /** RVN END */
         }
         in.pushKV("sequence", (int64_t)txin.nSequence);
         vin.push_back(in);

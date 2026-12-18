@@ -18,6 +18,9 @@ static const char ADDRESS_ASSET_QUANTITY_FLAG = 'C';
 static const char MY_ASSET_FLAG = 'M';
 static const char BLOCK_ASSET_UNDO_DATA = 'U';
 static const char MEMPOOL_REISSUED_TX = 'Z';
+static const char ASSET_DUMP_OPEN = 'O';
+static const char ASSET_DUMP_TIP = 'T';
+static constexpr uint8_t ASSET_DUMP_TIP_VERSION = 1;
 
 static size_t MAX_DATABASE_RESULTS = 50000;
 
@@ -101,6 +104,35 @@ bool CAssetsDB::ReadBlockUndoAssetData(const uint256 &blockhash, std::vector<std
 bool CAssetsDB::WriteReissuedMempoolState()
 {
     return Write(MEMPOOL_REISSUED_TX, mapReissuedAssets);
+}
+
+bool CAssetsDB::MarkAssetDumpOpen()
+{
+    return Write(ASSET_DUMP_OPEN, '1', true);
+}
+
+bool CAssetsDB::IsAssetDumpOpen() const
+{
+    return Exists(ASSET_DUMP_OPEN);
+}
+
+bool CAssetsDB::ReadAssetDumpTip(uint256& tip) const
+{
+    std::pair<uint8_t, uint256> marker;
+    if (!Read(ASSET_DUMP_TIP, marker) || marker.first != ASSET_DUMP_TIP_VERSION) {
+        tip.SetNull();
+        return false;
+    }
+    tip = marker.second;
+    return true;
+}
+
+bool CAssetsDB::WriteAssetDumpTip(const uint256& tip)
+{
+    CDBBatch batch(*this);
+    batch.Erase(ASSET_DUMP_OPEN);
+    batch.Write(ASSET_DUMP_TIP, std::make_pair(ASSET_DUMP_TIP_VERSION, tip));
+    return WriteBatch(batch, true);
 }
 
 bool CAssetsDB::ReadReissuedMempoolState()
@@ -259,6 +291,8 @@ bool CAssetsDB::AddressDir(std::vector<std::pair<std::string, CAmount> >& vecAss
             std::pair<char, std::pair<std::string, std::string> > key;
             if (pcursor->GetKey(key) && key.first == ADDRESS_ASSET_QUANTITY_FLAG && key.second.first == address) {
                 totalEntries++;
+            } else {
+                break;
             }
             pcursor->Next();
         }
@@ -278,6 +312,8 @@ bool CAssetsDB::AddressDir(std::vector<std::pair<std::string, CAmount> >& vecAss
             std::pair<char, std::pair<std::string, std::string> > key;
             if (pcursor->GetKey(key) && key.first == ADDRESS_ASSET_QUANTITY_FLAG && key.second.first == address) {
                 table_size += 1;
+            } else {
+                break;
             }
             pcursor->Next();
         }
@@ -332,6 +368,8 @@ bool CAssetsDB::AssetAddressDir(std::vector<std::pair<std::string, CAmount> >& v
             std::pair<char, std::pair<std::string, std::string> > key;
             if (pcursor->GetKey(key) && key.first == ASSET_ADDRESS_QUANTITY_FLAG && key.second.first == assetName) {
                 totalEntries += 1;
+            } else {
+                break;
             }
             pcursor->Next();
         }
@@ -351,6 +389,8 @@ bool CAssetsDB::AssetAddressDir(std::vector<std::pair<std::string, CAmount> >& v
             std::pair<char, std::pair<std::string, std::string> > key;
             if (pcursor->GetKey(key) && key.first == ASSET_ADDRESS_QUANTITY_FLAG && key.second.first == assetName) {
                 table_size += 1;
+            } else {
+                break;
             }
             pcursor->Next();
         }

@@ -10,6 +10,7 @@
 #include "crypto/common.h"
 #include "prevector.h"
 #include "serialize.h"
+#include "script/witness.h"
 #include "amount.h"
 
 #include <assert.h>
@@ -33,6 +34,11 @@ static const int MAX_PUBKEYS_PER_MULTISIG = 20;
 
 // Maximum script length in bytes
 static const int MAX_SCRIPT_SIZE = 10000;
+
+// RIP-25 witness v3 (post-quantum script hash): the witness script may be
+// larger than MAX_SCRIPT_SIZE so that m-of-n scripts can carry inline
+// 1312-byte ML-DSA-44 public keys (15-of-15 is about 19.7 KB).
+static const int MAX_PQ_WITNESS_SCRIPT_SIZE = 25600;
 
 // Maximum number of values on script interpreter stack
 static const int MAX_STACK_SIZE = 1000;
@@ -664,18 +670,30 @@ public:
 
     /** RVN START */
     enum class txnouttype;
-    bool IsAssetScript(int& nType, bool& fIsOwner, int& nStartingIndex) const;
-    bool IsAssetScript(int& nType, bool& fIsOwner) const;
-    bool IsAssetScript() const;
+    bool IsAssetScript(int& nType, bool& fIsOwner, int& nStartingIndex, bool includeMineable = true) const;
+    bool IsAssetScript(int& nType, bool& fIsOwner, bool includeMineable = true) const;
+    bool IsAssetScript(bool includeMineable = true) const;
     bool IsNewAsset() const;
     bool IsOwnerAsset() const;
     bool IsReissueAsset() const;
+    bool IsIssueMineableAsset() const;
+    bool IsReissueMineableAsset() const;
     bool IsTransferAsset() const;
     bool IsAsset() const;
-    bool IsNullAsset() const; // Checks all three of the NULL Asset Tx types
-    bool IsNullAssetTxDataScript() const;
+    bool IsNullAsset() const; // Checks all three of the NULL Asset Tx types (legacy tag form only)
+    bool IsNullAsset(bool fTypedNullAssetData) const; // Also accepts the typed tag form when P2AH is active
+    bool IsNullAssetTxDataScript() const; // Legacy push20 tag form, the only one Core 4.8.x interprets
+    bool IsTypedNullAssetTxDataScript() const; // Typed push21 tag form, meaningful only after P2AH activation
+    bool IsNullAssetTxDataScript(bool fTypedNullAssetData) const;
     bool IsNullAssetVerifierTxDataScript() const;
     bool IsNullGlobalRestrictionAssetTxDataScript() const;
+    /** Pay-to-asset-hash (P2AH): exact 25 byte base script that commits to a hash of owner asset names */
+    bool IsPayToAssetAuthHash() const;
+    /** Pay-to-asset-hash base script with or without asset transfer data appended after it */
+    bool IsAssetAuthScript() const;
+    /** P2PKH prefix with OP_RVN_ASSET at index 25. The spend executes
+     *  OP_CHECKSIG, and GetOp treats every later byte as data. */
+    bool IsP2AHHeldAssetScript() const;
     /** RVN END */
 
     /** Used for obsolete pay-to-pubkey addresses indexing. */
@@ -707,7 +725,7 @@ struct CScriptWitness
 {
     // Note that this encodes the data elements being pushed, rather than
     // encoding them as a CScript that pushes them.
-    std::vector<std::vector<unsigned char> > stack;
+    CWitnessStack stack;
 
     // Some compilers complain without a default constructor
     CScriptWitness() { }

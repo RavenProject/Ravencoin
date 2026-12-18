@@ -6,11 +6,18 @@
 #include "test_raven.h"
 #include "chainparams.h"
 #include "consensus/consensus.h"
+#include "consensus/merkle.h"
 #include "consensus/validation.h"
 #include "crypto/sha256.h"
 #include "fs.h"
 #include "key.h"
 #include "validation.h"
+#include "assets/anchorbind.h"
+#include "assets/authchain.h"
+#include "assets/mineabledb.h"
+#include "assets/assets.h"
+#include "assets/assetdb.h"
+#include "assets/restricteddb.h"
 #include "miner.h"
 #include "net_processing.h"
 #include "pubkey.h"
@@ -22,7 +29,9 @@
 #include "rpc/server.h"
 #include "rpc/register.h"
 #include "script/sigcache.h"
+#include "assets/mineable.h"
 
+#include <map>
 #include <memory>
 
 uint256 insecure_rand_seed = GetRandHash();
@@ -50,6 +59,13 @@ BasicTestingSetup::BasicTestingSetup(const std::string &chainName)
 
 BasicTestingSetup::~BasicTestingSetup()
 {
+    SetAssetsActive(false);
+    SetRip5AssetsActive(false);
+    SetMineableAssetsActive(false);
+    SetEnforcedValues(false);
+    SetEnforcedCoinbase(false);
+    SetTransferScriptsSizeActive(false);
+    fAssetIndex = false;
     ECC_Stop();
 }
 
@@ -79,6 +95,17 @@ TestingSetup::TestingSetup(const std::string &chainName) : BasicTestingSetup(cha
     }
 
     passets = new CAssetsCache();
+    pmineabledb = new CMineableAssetsDB(1 << 20, true, true);
+    pmineablecache = new CMineableAssetsCache(pmineabledb);
+    panchorbinddb = new CAnchorBindDB(1 << 20, true, true);
+    panchorbindcache = new CAnchorBindCache(panchorbinddb);
+    pauthchaindb = new CAuthChainDB(1 << 20, true, true);
+    pauthchaincache = new CAuthChainCache(pauthchaindb);
+    if (!pauthchaincache->Load()) {
+        throw std::runtime_error("Auth chain index failed to load.");
+    }
+    passetsdb = new CAssetsDB(1 << 20, true, true);
+    prestricteddb = new CRestrictedDB(1 << 20, true, true);
     {
         CValidationState state;
         if (!ActivateBestChain(state, chainparams))
@@ -107,6 +134,22 @@ TestingSetup::~TestingSetup()
     delete pcoinsdbview;
     delete pblocktree;
     delete passets;
+    delete pmineablecache;
+    pmineablecache = nullptr;
+    delete pmineabledb;
+    pmineabledb = nullptr;
+    delete panchorbindcache;
+    panchorbindcache = nullptr;
+    delete panchorbinddb;
+    panchorbinddb = nullptr;
+    delete pauthchaincache;
+    pauthchaincache = nullptr;
+    delete pauthchaindb;
+    pauthchaindb = nullptr;
+    delete passetsdb;
+    passetsdb = nullptr;
+    delete prestricteddb;
+    prestricteddb = nullptr;
     fs::remove_all(pathTemp);
 }
 
@@ -127,6 +170,37 @@ TestChain100Setup::TestChain100Setup() : TestingSetup(CBaseChainParams::REGTEST)
 // Create a new block with just given transactions, coinbase paying to
 // scriptPubKey, and try to add it to the current chain.
 //
+static int TestWitnessCommitmentIndex(const CBlock& block)
+{
+    int commitpos = -1;
+    if (!block.vtx.empty()) {
+        for (size_t o = 0; o < block.vtx[0]->vout.size(); o++) {
+            const CScript& script = block.vtx[0]->vout[o].scriptPubKey;
+            if (script.size() >= 38 && script[0] == OP_RETURN && script[1] == 0x24 &&
+                script[2] == 0xaa && script[3] == 0x21 && script[4] == 0xa9 && script[5] == 0xed) {
+                commitpos = static_cast<int>(o);
+            }
+        }
+    }
+    return commitpos;
+}
+
+static void RefreshBlockCommitments(CBlock& block, const CChainParams& chainparams)
+{
+    // CreateNewBlock commits the witness merkle of its own tx set. The tests
+    // replace that set, so the commitment has to be built again or the block
+    // fails bad-witness-merkle-match.
+    CMutableTransaction coinbase(*block.vtx[0]);
+    const int commitpos = TestWitnessCommitmentIndex(block);
+    if (commitpos != -1)
+        coinbase.vout.erase(coinbase.vout.begin() + commitpos);
+    block.vtx[0] = MakeTransactionRef(std::move(coinbase));
+    unsigned int extraNonce = 0;
+    IncrementExtraNonce(&block, chainActive.Tip(), extraNonce);
+    GenerateCoinbaseCommitment(block, chainActive.Tip(), chainparams.GetConsensus());
+    block.hashMerkleRoot = BlockMerkleRoot(block);
+}
+
 CBlock
 TestChain100Setup::CreateAndProcessBlock(const std::vector<CMutableTransaction> &txns, const CScript &scriptPubKey)
 {
@@ -138,9 +212,7 @@ TestChain100Setup::CreateAndProcessBlock(const std::vector<CMutableTransaction> 
     block.vtx.resize(1);
     for (const CMutableTransaction &tx : txns)
         block.vtx.push_back(MakeTransactionRef(tx));
-    // IncrementExtraNonce creates a valid coinbase and merkleRoot
-    unsigned int extraNonce = 0;
-    IncrementExtraNonce(&block, chainActive.Tip(), extraNonce);
+    RefreshBlockCommitments(block, chainparams);
 
     uint256 mix_hash;
     while (!CheckProofOfWork(block.GetHashFull(mix_hash), block.nBits, chainparams.GetConsensus())) { ++block.nNonce64; ++block.nNonce;};
@@ -151,6 +223,52 @@ TestChain100Setup::CreateAndProcessBlock(const std::vector<CMutableTransaction> 
 
     CBlock result = block;
     return result;
+}
+
+CBlock
+TestChain100Setup::CreateAndProcessBlockWithMineableClaims(const std::vector<CMutableTransaction> &txns,
+                                                           const CScript &scriptPubKey,
+                                                           const std::map<std::string, CAmount> &mineableClaims)
+{
+    std::vector<CTxOut> outputs;
+    for (const auto& claim : mineableClaims) {
+        CAssetTransfer transfer(claim.first, claim.second);
+        CScript claimScript = scriptPubKey;
+        transfer.ConstructTransaction(claimScript);
+        outputs.emplace_back(0, claimScript);
+    }
+    return CreateAndProcessBlockWithCoinbaseOutputs(txns, scriptPubKey, outputs);
+}
+
+CBlock
+TestChain100Setup::CreateAndProcessBlockWithCoinbaseOutputs(const std::vector<CMutableTransaction> &txns,
+                                                            const CScript &scriptPubKey,
+                                                            const std::vector<CTxOut> &outputs)
+{
+    const CChainParams &chainparams = GetParams();
+    std::unique_ptr<CBlockTemplate> pblocktemplate = BlockAssembler(chainparams).CreateNewBlock(scriptPubKey);
+    CBlock &block = pblocktemplate->block;
+
+    block.vtx.resize(1);
+    for (const CMutableTransaction &tx : txns)
+        block.vtx.push_back(MakeTransactionRef(tx));
+
+    CMutableTransaction coinbase = *block.vtx[0];
+    const int commitpos = TestWitnessCommitmentIndex(block);
+    if (commitpos != -1)
+        coinbase.vout.erase(coinbase.vout.begin() + commitpos);
+    coinbase.vout.insert(coinbase.vout.end(), outputs.begin(), outputs.end());
+    block.vtx[0] = MakeTransactionRef(coinbase);
+    RefreshBlockCommitments(block, chainparams);
+
+    uint256 mix_hash;
+    while (!CheckProofOfWork(block.GetHashFull(mix_hash), block.nBits, chainparams.GetConsensus())) { ++block.nNonce64; ++block.nNonce;};
+    block.mix_hash = mix_hash;
+
+    std::shared_ptr<const CBlock> shared_pblock = std::make_shared<const CBlock>(block);
+    ProcessNewBlock(chainparams, shared_pblock, true, nullptr);
+
+    return block;
 }
 
 TestChain100Setup::~TestChain100Setup()

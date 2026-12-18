@@ -74,6 +74,27 @@ class WalletAccountsTest(RavenTestFramework):
         # otherwise we're off by exactly the fee amount as that's mined
         # and matures in the next 100 blocks
         node.sendfrom("", common_address, fee)
+
+        # A receive-tab address is stored in the address book before the
+        # deprecated account RPC is called. It must remain the account address.
+        receive_account = "receive-created"
+        receive_address = node.getnewaddress(receive_account)
+        assert_equal(node.getaccountaddress(receive_account), receive_address)
+        assert_equal(node.getaddressesbyaccount(receive_account), [receive_address])
+
+        # A watch-only key imported under a label is also a "receive" entry,
+        # but the wallet cannot spend from it. It must never become the
+        # account address.
+        watch_account = "watch-only-import"
+        foreign_pubkey = "0279be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798"
+        node.importpubkey(foreign_pubkey, watch_account, False)
+        watch_address = node.getaddressesbyaccount(watch_account)[0]
+        assert_equal(node.validateaddress(watch_address)['ismine'], False)
+        account_address = node.getaccountaddress(watch_account)
+        assert account_address != watch_address
+        assert_equal(node.validateaddress(account_address)['ismine'], True)
+        assert_equal(node.getaccountaddress(watch_account), account_address)
+
         accounts = ["a", "b", "c", "d", "e"]
         amount_to_send = 1.0
         account_addresses = dict()
@@ -105,7 +126,7 @@ class WalletAccountsTest(RavenTestFramework):
 
         node.generate(101)
 
-        expected_account_balances = {"": 520000}
+        expected_account_balances = {"": 520000, receive_account: 0, watch_account: 0}
         for account in accounts:
             expected_account_balances[account] = 0
         

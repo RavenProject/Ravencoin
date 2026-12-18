@@ -154,6 +154,10 @@ UniValue blockToDeltasJSON(const CBlock& block, const CBlockIndex* blockindex)
                         delta.push_back(Pair("address", CRavenAddress(CKeyID(spentInfo.addressHash)).ToString()));
                     } else if (spentInfo.addressType == 2)  {
                         delta.push_back(Pair("address", CRavenAddress(CScriptID(spentInfo.addressHash)).ToString()));
+                    } else if (spentInfo.addressType == 3)  {
+                        /** RVN START */
+                        delta.push_back(Pair("address", AssetAuthIndexLabel(spentInfo.addressHash)));
+                        /** RVN END */
                     } else {
                         continue;
                     }
@@ -186,6 +190,10 @@ UniValue blockToDeltasJSON(const CBlock& block, const CBlockIndex* blockindex)
             } else if (out.scriptPubKey.IsPayToPublicKeyHash()) {
                 std::vector<unsigned char> hashBytes(out.scriptPubKey.begin()+3, out.scriptPubKey.begin()+23);
                 delta.push_back(Pair("address", CRavenAddress(CKeyID(uint160(hashBytes))).ToString()));
+            } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
+                /** RVN START - render from the script: the full 32-byte P2AH address */
+                delta.push_back(Pair("address", EncodeDestination(CAssetAuthID(uint256(std::vector<unsigned char>(out.scriptPubKey.begin()+2, out.scriptPubKey.begin()+34))))));
+                /** RVN END */
             } else {
                 continue;
             }
@@ -1243,9 +1251,10 @@ UniValue gettxout(const JSONRPCRequest& request)
             "     \"reqSigs\" : n,          (numeric) Number of required signatures\n"
             "     \"type\" : \"pubkeyhash\", (string) The type, eg pubkeyhash\n"
             "     \"addresses\" : [          (array of string) array of raven addresses\n"
-            "        \"address\"     (string) raven address\n"
+            "        \"address\"     (string) raven address. For a protected asset output, the holder: assetID|PQ address, or a P2AH address\n"
             "        ,...\n"
-            "     ]\n"
+            "     ],\n"
+            "     \"holder_id\" : \"id\"     (string, optional) For a protected asset output, the 20-byte holder ID that tag and freeze RPCs and snapshots use. It has no private key: never pay RVN to it\n"
             "  },\n"
             "  \"coinbase\" : true|false   (boolean) Coinbase or not\n"
             "}\n"
@@ -1505,6 +1514,10 @@ UniValue getblockchaininfo(const JSONRPCRequest& request)
     BIP9SoftForkDescPushBack(bip9_softforks, "enforce", consensusParams, Consensus::DEPLOYMENT_ENFORCE_VALUE);
     BIP9SoftForkDescPushBack(bip9_softforks, "coinbase", consensusParams, Consensus::DEPLOYMENT_COINBASE_ASSETS);
     BIP9SoftForkDescPushBack(bip9_softforks, "transfer_overflow", consensusParams, Consensus::DEPLOYMENT_TRANSFER_OVERFLOW);
+    BIP9SoftForkDescPushBack(bip9_softforks, "pq_hybrid", consensusParams, Consensus::DEPLOYMENT_PQ_HYBRID);
+    BIP9SoftForkDescPushBack(bip9_softforks, "pq_assets", consensusParams, Consensus::DEPLOYMENT_PQ_ASSETS);
+    BIP9SoftForkDescPushBack(bip9_softforks, "mineable_assets", consensusParams, Consensus::DEPLOYMENT_MINEABLE_ASSETS);
+    BIP9SoftForkDescPushBack(bip9_softforks, "assetauth", consensusParams, Consensus::DEPLOYMENT_P2AH);
     obj.push_back(Pair("softforks",             softforks));
     obj.push_back(Pair("bip9_softforks", bip9_softforks));
 

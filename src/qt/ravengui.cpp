@@ -761,6 +761,7 @@ void RavenGUI::createToolBars()
         // Network request code for the header widget
         QObject::connect(networkManager, &QNetworkAccessManager::finished,
                          this, [=](QNetworkReply *reply) {
+                    reply->deleteLater();
                     if (reply->error()) {
                         labelCurrentPrice->setText("");
                         qDebug() << reply->errorString();
@@ -819,6 +820,7 @@ void RavenGUI::createToolBars()
         // Network request code for the header widget
         QObject::connect(networkVersionManager, &QNetworkAccessManager::finished,
                          this, [=](QNetworkReply *reply) {
+                    reply->deleteLater();
                     if (reply->error()) {
                         qDebug() << reply->errorString();
                         return;
@@ -914,6 +916,9 @@ void RavenGUI::createToolBars()
 
 void RavenGUI::updateIconsOnlyToolbar(bool IconsOnly)
 {
+    if (!labelToolbar || !m_toolbar)
+        return;
+
     if(IconsOnly) {
         labelToolbar->setPixmap(QPixmap::fromImage(QImage(":/icons/rvntext")));
         m_toolbar->setMaximumWidth(65);
@@ -1866,6 +1871,10 @@ void RavenGUI::onCurrencyChange(int newIndex)
     qDebug() << "RavenGUI::onPriceUnitChange: " + QString::number(newIndex);
 
     if(newIndex < 0 || newIndex >= CurrencyUnits::count()){
+        return;
+    }
+
+    if (!comboRvnUnit) {
         return;
     }
 

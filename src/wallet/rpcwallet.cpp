@@ -5,11 +5,14 @@
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
 #include "amount.h"
+#include "assets/assets.h"
 #include "base58.h"
+#include "bech32.h"
 #include "chain.h"
 #include "consensus/validation.h"
 #include "core_io.h"
 #include "httpserver.h"
+#include "hash.h"
 #include "validation.h"
 #include "net.h"
 #include "policy/feerate.h"
@@ -20,10 +23,13 @@
 #include "rpc/safemode.h"
 #include "rpc/server.h"
 #include "script/sign.h"
+#include "script/ismine.h"
+#include "crypto/sha256.h"
 #include "timedata.h"
 #include "util.h"
 #include "utiltime.h"
 #include "utilmoneystr.h"
+#include "pqkey.h"
 #include "wallet/coincontrol.h"
 #include "wallet/feebumper.h"
 #include "wallet/wallet.h"
@@ -62,7 +68,15 @@ std::string HelpRequiringPassphrase(CWallet * const pwallet)
 
 bool EnsureWalletIsAvailable(CWallet * const pwallet, bool avoidException)
 {
-    if (pwallet) return true;
+    if (pwallet) {
+        if (!pwallet->IsEncryptionRewritePending())
+            return true;
+        if (avoidException)
+            return false;
+        throw JSONRPCError(
+            RPC_WALLET_ERROR,
+            "Wallet encryption recovery is pending. Restart before using this wallet.");
+    }
     if (avoidException) return false;
     if (::vpwallets.empty()) {
         // Note: It isn't currently possible to trigger this error because
@@ -222,6 +236,403 @@ UniValue getnewaddress(const JSONRPCRequest& request)
     return EncodeDestination(keyID);
 }
 
+
+// ---------------- RIP-25 witness v3: post-quantum scripts ----------------
+
+static UniValue DescribePQScript(const CScript& witnessScript)
+{
+    uint256 scriptHash;
+    CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(scriptHash.begin());
+    UniValue result(UniValue::VOBJ);
+    result.push_back(Pair("address", EncodeDestination(WitnessV3PQScriptDestination(scriptHash))));
+    result.push_back(Pair("witness_program", scriptHash.GetHex()));
+    result.push_back(Pair("witness_script", HexStr(witnessScript.begin(), witnessScript.end())));
+    result.push_back(Pair("asset_destination", EncodeProtectedAssetDestination(3, scriptHash)));
+    int nRequired = 0;
+    bool fSingle = false;
+    std::vector<std::vector<unsigned char>> keys;
+    if (ParsePQScriptTemplate(witnessScript, nRequired, keys, fSingle)) {
+        result.push_back(Pair("template", fSingle ? "single-key" : "multisig"));
+        result.push_back(Pair("sigsrequired", nRequired));
+        result.push_back(Pair("keys", (int)keys.size()));
+    } else {
+        result.push_back(Pair("template", "custom"));
+    }
+    return result;
+}
+
+static CScript ParsePQScriptHex(const UniValue& value)
+{
+    const std::vector<unsigned char> bytes = ParseHexV(value, "witness_script");
+    if (bytes.empty() || bytes.size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, strprintf("witness_script must be 1 to %d bytes", MAX_PQ_WITNESS_SCRIPT_SIZE));
+    return CScript(bytes.begin(), bytes.end());
+}
+
+UniValue getpqpubkey(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error(
+            "getpqpubkey \"pqaddress\"\n"
+            "Returns the 1312-byte ML-DSA-44 public key (hex) of a wallet PQ address, for building PQ scripts.\n"
+            "\nArguments:\n"
+            "1. \"pqaddress\"   (string, required) A PQ address (witness v2) of this wallet\n"
+            "\nResult:\n"
+            "\"hex\"           (string) The public key\n"
+            "\nExamples:\n"
+            + HelpExampleCli("getpqpubkey", "\"pqaddress\"")
+            + HelpExampleRpc("getpqpubkey", "\"pqaddress\""));
+    LOCK2(cs_main, pwallet->cs_wallet);
+    const CTxDestination dest = DecodeDestination(request.params[0].get_str());
+    const WitnessV2PQDestination* pq = boost::get<WitnessV2PQDestination>(&dest);
+    if (!pq)
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Not a post-quantum (witness v2) address");
+    CPQPubKey pubkey;
+    if (!pwallet->GetPQPubKey(pq->witnessProgram, pubkey))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Public key for this address is not in the wallet");
+    const std::vector<unsigned char> vch = pubkey.GetVch();
+    return HexStr(vch.begin(), vch.end());
+}
+
+UniValue createpqscriptaddress(const JSONRPCRequest& request)
+{
+    if (request.fHelp || request.params.size() != 1)
+        throw std::runtime_error(
+            "createpqscriptaddress \"witness_script\"\n"
+            "Returns the witness-v3 post-quantum script address for a witness script (hex), its program,\n"
+            "and the asset destination for holding assets under it. Does not touch the wallet.\n"
+            "\nArguments:\n"
+            "1. \"witness_script\"   (string, required) The witness script (hex)\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"address\": \"address\",            (string) The witness-v3 address\n"
+            "  \"witness_program\": \"hex\",        (string) The 32-byte program, SHA-256 of the witness script\n"
+            "  \"witness_script\": \"hex\",         (string) The witness script\n"
+            "  \"asset_destination\": \"id|addr\",  (string) The destination for holding assets under this script\n"
+            "  \"template\": \"type\",              (string) single-key, multisig or custom\n"
+            "  \"sigsrequired\": n,                (numeric, optional) Signatures needed, for single-key and multisig\n"
+            "  \"keys\": n,                        (numeric, optional) Number of keys, for single-key and multisig\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("createpqscriptaddress", "\"witness_script\"")
+            + HelpExampleRpc("createpqscriptaddress", "\"witness_script\""));
+    return DescribePQScript(ParsePQScriptHex(request.params[0]));
+}
+
+UniValue importpqscript(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.empty() || request.params.size() > 2)
+        throw std::runtime_error(
+            "importpqscript \"witness_script\" ( \"label\" )\n"
+            "Stores a post-quantum witness script so the wallet can track and sign for its v3 address.\n"
+            "Scripts whose keys are all in the wallet become spendable. Partly owned and timelocked scripts are\n"
+            "watched: spend them with createrawtransaction, signrawtransaction and combinerawtransaction.\n"
+            "Does not rescan: import before the address receives funds, or rescan afterwards.\n"
+            "\nArguments:\n"
+            "1. \"witness_script\"   (string, required) The witness script (hex)\n"
+            "2. \"label\"            (string, optional) A label for the address\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"address\": \"address\",            (string) The witness-v3 address\n"
+            "  \"witness_program\": \"hex\",        (string) The 32-byte program, SHA-256 of the witness script\n"
+            "  \"witness_script\": \"hex\",         (string) The witness script\n"
+            "  \"asset_destination\": \"id|addr\",  (string) The destination for holding assets under this script\n"
+            "  \"template\": \"type\",              (string) single-key, multisig or custom\n"
+            "  \"sigsrequired\": n,                (numeric, optional) Signatures needed, for single-key and multisig\n"
+            "  \"keys\": n,                        (numeric, optional) Number of keys, for single-key and multisig\n"
+            "  \"ismine\": true|false              (boolean) Whether the wallet can spend it alone\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("importpqscript", "\"witness_script\" \"label\"")
+            + HelpExampleRpc("importpqscript", "\"witness_script\", \"label\""));
+    LOCK2(cs_main, pwallet->cs_wallet);
+    if (!IsPQHybridDeployed())
+        throw JSONRPCError(RPC_WALLET_ERROR, "RIP-25 is not active on this network; refusing to track an unprotected witness-v3 address");
+    const CScript witnessScript = ParsePQScriptHex(request.params[0]);
+    std::string strLabel;
+    if (request.params.size() > 1 && !request.params[1].isNull())
+        strLabel = AccountFromValue(request.params[1]);
+    if (!pwallet->AddWitnessV3Script(witnessScript))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to store the witness script");
+    const CScript spk = GetScriptForWitnessV3PQScript(witnessScript);
+    CTxDestination dest;
+    ExtractDestination(spk, dest);
+    if (::IsMine(*pwallet, spk) != ISMINE_SPENDABLE && !pwallet->HaveWatchOnly(spk))
+        pwallet->AddWatchOnly(spk, 0);
+    pwallet->SetAddressBook(dest, strLabel, "receive");
+    UniValue result = DescribePQScript(witnessScript);
+    result.push_back(Pair("ismine", ::IsMine(*pwallet, spk) == ISMINE_SPENDABLE));
+    return result;
+}
+
+UniValue addpqmultisigaddress(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() < 2 || request.params.size() > 3)
+        throw std::runtime_error(
+            "addpqmultisigaddress nrequired [\"key\",...] ( \"label\" )\n"
+            "Builds an m-of-n post-quantum multisig witness script (OP_m <pk>... OP_n OP_CHECKMULTISIG)\n"
+            "and imports it. Each key is a wallet PQ address or a 1312-byte ML-DSA-44 public key (hex).\n"
+            "\nArguments:\n"
+            "1. nrequired         (numeric, required) The number of signatures required, 1 to the number of keys\n"
+            "2. \"keys\"            (array, required) 1 to 16 keys\n"
+            "3. \"label\"           (string, optional) A label for the address\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"address\": \"address\",            (string) The witness-v3 address\n"
+            "  \"witness_program\": \"hex\",        (string) The 32-byte program, SHA-256 of the witness script\n"
+            "  \"witness_script\": \"hex\",         (string) The witness script\n"
+            "  \"asset_destination\": \"id|addr\",  (string) The destination for holding assets under this script\n"
+            "  \"template\": \"type\",              (string) single-key, multisig or custom\n"
+            "  \"sigsrequired\": n,                (numeric, optional) Signatures needed, for single-key and multisig\n"
+            "  \"keys\": n,                        (numeric, optional) Number of keys, for single-key and multisig\n"
+            "  \"ismine\": true|false              (boolean) Whether the wallet can spend it alone\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("addpqmultisigaddress", "2 \"[\\\"pqaddress1\\\",\\\"pqaddress2\\\"]\"")
+            + HelpExampleRpc("addpqmultisigaddress", "2, [\"pqaddress1\",\"pqaddress2\"]"));
+    LOCK2(cs_main, pwallet->cs_wallet);
+    if (!IsPQHybridDeployed())
+        throw JSONRPCError(RPC_WALLET_ERROR, "RIP-25 is not active on this network");
+    const int nRequired = request.params[0].get_int();
+    const UniValue& keysIn = request.params[1].get_array();
+    if (keysIn.size() < 1 || keysIn.size() > 16 || nRequired < 1 || nRequired > (int)keysIn.size())
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Need 1 <= nrequired <= number of keys <= 16");
+    CScript witnessScript;
+    witnessScript << CScript::EncodeOP_N(nRequired);
+    for (size_t i = 0; i < keysIn.size(); ++i) {
+        const std::string key = keysIn[i].get_str();
+        std::vector<unsigned char> pubkey;
+        const CTxDestination dest = DecodeDestination(key);
+        if (const WitnessV2PQDestination* pq = boost::get<WitnessV2PQDestination>(&dest)) {
+            CPQPubKey pqPubKey;
+            if (!pwallet->GetPQPubKey(pq->witnessProgram, pqPubKey))
+                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Key for " + key + " is not in the wallet; pass its public key instead");
+            pubkey = pqPubKey.GetVch();
+        } else if (IsHex(key)) {
+            pubkey = ParseHex(key);
+        }
+        if (pubkey.size() != 1312)
+            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Not a PQ address or 1312-byte ML-DSA-44 public key: " + key.substr(0, 40));
+        witnessScript << pubkey;
+    }
+    witnessScript << CScript::EncodeOP_N(keysIn.size()) << OP_CHECKMULTISIG;
+    if (witnessScript.size() > (size_t)MAX_PQ_WITNESS_SCRIPT_SIZE)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Witness script too large");
+    std::string strLabel;
+    if (request.params.size() > 2 && !request.params[2].isNull())
+        strLabel = AccountFromValue(request.params[2]);
+    if (!pwallet->AddWitnessV3Script(witnessScript))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Failed to store the witness script");
+    const CScript spk = GetScriptForWitnessV3PQScript(witnessScript);
+    CTxDestination dest;
+    ExtractDestination(spk, dest);
+    if (::IsMine(*pwallet, spk) != ISMINE_SPENDABLE && !pwallet->HaveWatchOnly(spk))
+        pwallet->AddWatchOnly(spk, 0);
+    pwallet->SetAddressBook(dest, strLabel, "receive");
+    UniValue result = DescribePQScript(witnessScript);
+    result.push_back(Pair("ismine", ::IsMine(*pwallet, spk) == ISMINE_SPENDABLE));
+    return result;
+}
+
+UniValue getnewpqaddress(const JSONRPCRequest& request)
+{
+    CWallet * const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() > 1)
+        throw std::runtime_error(
+            "getnewpqaddress ( \"account\" )\n"
+            "Returns a new post-quantum Raven address (witness v2, ML-DSA-44).\n"
+            "\nArguments:\n"
+            "1. \"account\"   (string, optional) DEPRECATED. The account to assign the address to\n"
+            "\nResult:\n"
+            "\"address\"     (string) The new PQ address\n"
+            "\nExamples:\n"
+            + HelpExampleCli("getnewpqaddress", "")
+            + HelpExampleRpc("getnewpqaddress", ""));
+    LOCK2(cs_main, pwallet->cs_wallet);
+
+    // RIP-25 witness-v2 outputs are anyone-can-spend to pre-activation consensus.
+    // Do not let mainnet wallets generate addresses that are not yet protected.
+    if (!IsPQHybridDeployed())
+        throw JSONRPCError(RPC_WALLET_ERROR, "RIP-25 is not active on this network; refusing to generate an unprotected witness-v2 address");
+
+    EnsureWalletIsUnlocked(pwallet);
+
+    std::string strAccount;
+    if (!request.params[0].isNull()) strAccount = AccountFromValue(request.params[0]);
+    CPQPubKey pqPubKey;
+    if (!pwallet->GenerateNewPQKey(pqPubKey))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: Failed to derive and persist ML-DSA-44 keypair");
+    uint256 witnessProgram = pqPubKey.GetWitnessProgram();
+    WitnessV2PQDestination dest(witnessProgram);
+    pwallet->SetAddressBook(dest, strAccount, "receive");
+    return EncodeDestination(dest);
+}
+
+UniValue recoverpqkeys(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() != 4) {
+        throw std::runtime_error(
+            "recoverpqkeys start_index end_index start_height stop_height\n"
+            "Restore deterministic PQ keys in an inclusive index range and rescan an inclusive block range.\n"
+            "At most 100 keys and 100000 blocks may be processed per call. Split larger recovery into multiple calls.\n"
+            "All keys and the next allocation index are persisted before the rescan. If the rescan fails or is aborted, retry the same call.\n"
+            "The next allocation index advances past end_index, including unused indices.\n"
+            "An encrypted wallet must be unlocked. This cannot recover older random PQ keys; those require a wallet-file backup.\n"
+            "\nArguments:\n"
+            "1. start_index    (numeric, required) first hardened PQ receive index\n"
+            "2. end_index      (numeric, required) last hardened PQ receive index\n"
+            "3. start_height   (numeric, required) first block to rescan\n"
+            "4. stop_height    (numeric, required) last block to rescan\n"
+            "\nResult:\n"
+            "{\"start_index\":n,\"end_index\":n,\"new_keys\":n,\"next_index\":n,\"start_height\":n,\"stop_height\":n}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("recoverpqkeys", "0 99 0 1000")
+            + HelpExampleRpc("recoverpqkeys", "0, 99, 0, 1000"));
+    }
+
+    const int64_t startIndex = request.params[0].get_int64();
+    const int64_t endIndex = request.params[1].get_int64();
+    const int64_t startHeight = request.params[2].get_int64();
+    const int64_t stopHeight = request.params[3].get_int64();
+    if (startIndex < 0 || endIndex < startIndex ||
+        endIndex >= CPQHDChain::MAX_COUNTER || endIndex - startIndex >= 100) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                           "Invalid PQ index range: use 1 to 100 indices below 2147483648");
+    }
+
+    LOCK2(cs_main, pwallet->cs_wallet);
+    if (startHeight < 0 || stopHeight < startHeight ||
+        stopHeight > chainActive.Height() || stopHeight - startHeight >= 100000) {
+        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                           "Invalid block height range: use 1 to 100000 available blocks");
+    }
+    if (!pwallet->IsHDEnabled() || !pwallet->GetPQHDChain().IsValid()) {
+        throw JSONRPCError(RPC_WALLET_ERROR,
+                           "PQ recovery requires a valid HD wallet");
+    }
+    EnsureWalletIsUnlocked(pwallet);
+
+    CBlockIndex* const pindexStart = chainActive[static_cast<int>(startHeight)];
+    CBlockIndex* const pindexStop = chainActive[static_cast<int>(stopHeight)];
+    if (fPruneMode) {
+        for (CBlockIndex* block = pindexStop;
+             block && block->nHeight >= pindexStart->nHeight;
+             block = block->pprev) {
+            if (!(block->nStatus & BLOCK_HAVE_DATA)) {
+                throw JSONRPCError(RPC_MISC_ERROR,
+                                   "Requested block range contains pruned data");
+            }
+        }
+    }
+
+    int newKeys = 0;
+    for (int64_t index = startIndex; index <= endIndex; ++index) {
+        bool added = false;
+        if (!pwallet->RecoverPQKey(static_cast<uint32_t>(index), added)) {
+            throw JSONRPCError(RPC_WALLET_ERROR,
+                               strprintf("PQ recovery stopped at index %u. Persisted keys remain available; retry the same range.",
+                                         static_cast<uint32_t>(index)));
+        }
+        if (added)
+            ++newKeys;
+    }
+
+    CBlockIndex* const failedBlock = pwallet->ScanForWalletTransactions(
+        pindexStart, pindexStop, true);
+    if (pwallet->IsAbortingRescan()) {
+        throw JSONRPCError(RPC_MISC_ERROR,
+                           "PQ recovery rescan aborted. Keys remain persisted; retry the same range.");
+    }
+    if (failedBlock) {
+        throw JSONRPCError(RPC_MISC_ERROR,
+                           "PQ recovery rescan failed. Keys remain persisted; retry the same range.");
+    }
+
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("start_index", startIndex);
+    result.pushKV("end_index", endIndex);
+    result.pushKV("new_keys", newKeys);
+    result.pushKV("next_index", static_cast<int64_t>(
+        pwallet->GetPQHDChain().nExternalChainCounter));
+    result.pushKV("start_height", startHeight);
+    result.pushKV("stop_height", stopHeight);
+    return result;
+}
+
+UniValue getnewpqassetaddress(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() > 1)
+        throw std::runtime_error(
+            "getnewpqassetaddress ( \"account\" )\n"
+            "Returns an asset identifier|PQ address destination for active RIP-25 asset rules. The identifier does not have a classical private key: never pay RVN to it.\n"
+            "\nArguments:\n"
+            "1. \"account\"   (string, optional) DEPRECATED. The account to assign the address to\n"
+            "\nResult:\n"
+            "\"assetID|pqaddress\"   (string) The asset destination\n"
+            "\nExamples:\n"
+            + HelpExampleCli("getnewpqassetaddress", "")
+            + HelpExampleRpc("getnewpqassetaddress", ""));
+    LOCK2(cs_main, pwallet->cs_wallet);
+
+    const int activationHeight = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
+    if (activationHeight < 0 || chainActive.Height() + 1 < activationHeight)
+        throw JSONRPCError(RPC_WALLET_ERROR, "PQ asset rules are not active; refusing to generate an unprotected asset destination");
+    EnsureWalletIsUnlocked(pwallet);
+
+    std::string account;
+    if (!request.params[0].isNull()) account = AccountFromValue(request.params[0]);
+    CPQPubKey pqPubKey;
+    if (!pwallet->GenerateNewPQKey(pqPubKey))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: Failed to derive and persist ML-DSA-44 keypair");
+    const WitnessV2PQDestination pqDestination(pqPubKey.GetWitnessProgram());
+    const CKeyID assetID(Hash160(pqDestination.witnessProgram.begin(),
+                                 pqDestination.witnessProgram.end()));
+    if (!pwallet->StoreOwnedPQAssetDestination(assetID, pqDestination.witnessProgram))
+        throw JSONRPCError(RPC_WALLET_ERROR, "Error: Failed to persist PQ-only asset destination");
+    pwallet->SetAddressBook(assetID, account, "pqasset");
+    pwallet->SetAddressBook(pqDestination, account, "receive");
+    return EncodePQAssetDestination(assetID, pqDestination.witnessProgram);
+}
+
+UniValue listpqassetaddresses(const JSONRPCRequest& request)
+{
+    CWallet* const pwallet = GetWalletForJSONRPCRequest(request);
+    if (!EnsureWalletIsAvailable(pwallet, request.fHelp)) return NullUniValue;
+    if (request.fHelp || request.params.size() != 0)
+        throw std::runtime_error(
+            "listpqassetaddresses\n"
+            "Returns saved wallet-owned PQ-only and historical paired asset destinations and whether PQ asset rules are active for the next block. Historical pairs cannot receive newly created asset outputs after activation. An inactive destination is not safe for receiving assets.\n"
+            "\nResult:\n"
+            "{\n"
+            "  \"active\": true|false,   (boolean) Whether PQ asset rules are active for the next block\n"
+            "  \"addresses\": [...]      (array) The asset destinations\n"
+            "}\n"
+            "\nExamples:\n"
+            + HelpExampleCli("listpqassetaddresses", "")
+            + HelpExampleRpc("listpqassetaddresses", ""));
+    LOCK2(cs_main, pwallet->cs_wallet);
+
+    const int activationHeight = GetPQAssetActivationHeightForPrev(chainActive.Tip(), GetParams().GetConsensus());
+    const bool active = activationHeight >= 0 && chainActive.Height() + 1 >= activationHeight;
+    UniValue result(UniValue::VOBJ);
+    result.pushKV("active", UniValue(active));
+    UniValue addresses(UniValue::VARR);
+    for (const std::string& descriptor : pwallet->GetOwnedPQAssetDestinations())
+        addresses.push_back(descriptor);
+    result.pushKV("addresses", addresses);
+    return result;
+}
 
 CTxDestination GetAccountAddress(CWallet* const pwallet, std::string strAccount, bool bForceNew=false)
 {
@@ -421,7 +832,7 @@ UniValue getaddressesbyaccount(const JSONRPCRequest& request)
     for (const std::pair<CTxDestination, CAddressBookData>& item : pwallet->mapAddressBook) {
         const CTxDestination& dest = item.first;
         const std::string& strName = item.second.name;
-        if (strName == strAccount) {
+        if (strName == strAccount && !pwallet->IsPQOnlyAssetID(dest)) {
             ret.push_back(EncodeDestination(dest));
         }
     }
@@ -448,7 +859,7 @@ static void SendMoney(CWallet * const pwallet, const CTxDestination &address, CA
 
     // Create and send the transaction
     CReserveKey reservekey(pwallet);
-    CAmount nFeeRequired;
+    CAmount nFeeRequired = 0;
     std::string strError;
     std::vector<CRecipient> vecSend;
     int nChangePosRet = -1;
@@ -534,11 +945,11 @@ UniValue sendtoaddress(const JSONRPCRequest& request)
 //    }
 
     if (!request.params[5].isNull()) {
-        coin_control.m_confirm_target = ParseConfirmTarget(request.params[6]);
+        coin_control.m_confirm_target = ParseConfirmTarget(request.params[5]);
     }
 
     if (!request.params[6].isNull()) {
-        if (!FeeModeFromString(request.params[7].get_str(), coin_control.m_fee_mode)) {
+        if (!FeeModeFromString(request.params[6].get_str(), coin_control.m_fee_mode)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
         }
     }
@@ -598,6 +1009,9 @@ UniValue sendfromaddress(const JSONRPCRequest& request)
     if (!IsValidDestination(from_dest)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid from address");
     }
+    if (boost::get<CAssetAuthID>(&from_dest)) {
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Cannot send from a P2AH address: its coins only move with its owner assets. Use spendassetauth");
+    }
     coin_control.destChange = from_dest;
 
     CTxDestination dest = DecodeDestination(request.params[1].get_str());
@@ -639,14 +1053,18 @@ UniValue sendfromaddress(const JSONRPCRequest& request)
 
     // Wallet comments
     CWalletTx wtx;
-    if (!request.params[3].isNull() && !request.params[2].get_str().empty())
-        wtx.mapValue["comment"] = request.params[2].get_str();
-    if (!request.params[4].isNull() && !request.params[3].get_str().empty())
-        wtx.mapValue["to"]      = request.params[3].get_str();
 
+    // Comment
+    if (!request.params[3].isNull() && !request.params[3].get_str().empty())
+        wtx.mapValue["comment"] = request.params[3].get_str();
+
+    // Comment to
+    if (!request.params[4].isNull() && !request.params[4].get_str().empty())
+        wtx.mapValue["to"] = request.params[4].get_str();
+        
     bool fSubtractFeeFromAmount = false;
     if (!request.params[5].isNull()) {
-        fSubtractFeeFromAmount = request.params[4].get_bool();
+        fSubtractFeeFromAmount = request.params[5].get_bool();
     }
 
     if (!request.params[6].isNull()) {
@@ -654,7 +1072,7 @@ UniValue sendfromaddress(const JSONRPCRequest& request)
     }
 
     if (!request.params[7].isNull()) {
-        if (!FeeModeFromString(request.params[8].get_str(), coin_control.m_fee_mode)) {
+        if (!FeeModeFromString(request.params[7].get_str(), coin_control.m_fee_mode)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
         }
     }
@@ -707,6 +1125,8 @@ UniValue listaddressgroupings(const JSONRPCRequest& request)
         UniValue jsonGrouping(UniValue::VARR);
         for (const CTxDestination& address : grouping)
         {
+            if (pwallet->IsPQOnlyAssetID(address))
+                continue;
             UniValue addressInfo(UniValue::VARR);
             addressInfo.push_back(EncodeDestination(address));
             addressInfo.push_back(ValueFromAmount(balances[address]));
@@ -717,7 +1137,8 @@ UniValue listaddressgroupings(const JSONRPCRequest& request)
             }
             jsonGrouping.push_back(addressInfo);
         }
-        jsonGroupings.push_back(jsonGrouping);
+        if (!jsonGrouping.empty())
+            jsonGroupings.push_back(jsonGrouping);
     }
     return jsonGroupings;
 }
@@ -1197,11 +1618,11 @@ UniValue sendmany(const JSONRPCRequest& request)
 //    }
 
     if (!request.params[5].isNull()) {
-        coin_control.m_confirm_target = ParseConfirmTarget(request.params[6]);
+        coin_control.m_confirm_target = ParseConfirmTarget(request.params[5]);
     }
 
     if (!request.params[6].isNull()) {
-        if (!FeeModeFromString(request.params[7].get_str(), coin_control.m_fee_mode)) {
+        if (!FeeModeFromString(request.params[6].get_str(), coin_control.m_fee_mode)) {
             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid estimate_mode parameter");
         }
     }
@@ -1369,6 +1790,13 @@ public:
         }
         return false;
     }
+    bool operator()(const WitnessV2PQDestination &dest) const { return false; }
+    bool operator()(const WitnessV3PQScriptDestination &dest) const { return false; }
+
+    bool operator()(const CAssetAuthID &assetAuthID) {
+        // P2AH addresses cannot be wrapped in witness scripts
+        return false;
+    }
 };
 
 UniValue addwitnessaddress(const JSONRPCRequest& request)
@@ -1484,6 +1912,8 @@ UniValue ListReceived(CWallet * const pwallet, const UniValue& params, bool fByA
     std::map<std::string, tallyitem> mapAccountTally;
     for (const std::pair<CTxDestination, CAddressBookData>& item : pwallet->mapAddressBook) {
         const CTxDestination& dest = item.first;
+        if (pwallet->IsPQOnlyAssetID(dest))
+            continue;
         const std::string& strAccount = item.second.name;
         std::map<CTxDestination, tallyitem>::iterator it = mapTally.find(dest);
         if (it == mapTally.end() && !fIncludeEmpty)
@@ -1641,6 +2071,21 @@ static void MaybePushAddress(UniValue & entry, const CTxDestination &dest)
     }
 }
 
+static std::string AssetHistoryDestination(const CWalletTx& wtx,
+                                           const CAssetOutputEntry& data)
+{
+    if (data.vout < 0 || static_cast<size_t>(data.vout) >= wtx.tx->vout.size())
+        return std::string();
+    LOCK(cs_main);
+    const CBlockIndex* originBlock = nullptr;
+    const int depth = wtx.GetDepthInMainChain(originBlock);
+    const int originHeight = depth > 0 && originBlock ? originBlock->nHeight : -1;
+    const int activationHeight = GetPQAssetActivationHeightForPrev(
+        chainActive.Tip(), GetParams().GetConsensus());
+    return EncodeContextualAssetDestination(
+        wtx.tx->vout[data.vout].scriptPubKey, originHeight, activationHeight);
+}
+
 /**
  * List transactions based on the given criteria.
  *
@@ -1750,7 +2195,7 @@ void ListTransactions(CWallet* const pwallet, const CWalletTx& wtx, const std::s
                 entry.push_back(Pair("message", EncodeAssetData(data.message)));
                 if (!data.message.empty() && data.expireTime > 0)
                     entry.push_back(Pair("message_expires", DateTimeStrFormat("%Y-%m-%d %H:%M:%S", data.expireTime)));
-                entry.push_back(Pair("destination", EncodeDestination(data.destination)));
+                entry.push_back(Pair("destination", AssetHistoryDestination(wtx, data)));
                 entry.push_back(Pair("vout", data.vout));
                 entry.push_back(Pair("category", "receive"));
                 if (fLong)
@@ -1774,7 +2219,7 @@ void ListTransactions(CWallet* const pwallet, const CWalletTx& wtx, const std::s
                 entry.push_back(Pair("message", EncodeAssetData(data.message)));
                 if (!data.message.empty() && data.expireTime > 0)
                     entry.push_back(Pair("message_expires", DateTimeStrFormat("%Y-%m-%d %H:%M:%S", data.expireTime)));
-                entry.push_back(Pair("destination", EncodeDestination(data.destination)));
+                entry.push_back(Pair("destination", AssetHistoryDestination(wtx, data)));
                 entry.push_back(Pair("vout", data.vout));
                 entry.push_back(Pair("category", "send"));
                 if (fLong)
@@ -2594,7 +3039,22 @@ UniValue encryptwallet(const JSONRPCRequest& request)
             "encryptwallet <passphrase>\n"
             "Encrypts the wallet with <passphrase>.");
 
+    if (!pwallet->GetDBHandle().ClearsFullPages()) {
+        throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED,
+            "Error: Wallet encryption is not supported by this build. Its Berkeley DB does not clear new "
+            "database pages in full, so the wallet file could keep plaintext keys. Build with the patched "
+            "Berkeley DB 4.8 from depends. The wallet was not changed.");
+    }
+
+    const bool wasCrypted = pwallet->IsCrypted();
     if (!pwallet->EncryptWallet(strWalletPass)) {
+        if (!wasCrypted && pwallet->IsCrypted()) {
+            StartShutdown();
+            throw JSONRPCError(
+                RPC_WALLET_ENCRYPTION_FAILED,
+                "Error: Wallet encryption failed after the live key state changed. "
+                "The Raven server is stopping; restart before using the wallet.");
+        }
         throw JSONRPCError(RPC_WALLET_ENCRYPTION_FAILED, "Error: Failed to encrypt the wallet.");
     }
 
@@ -2800,7 +3260,7 @@ UniValue getwalletinfo(const JSONRPCRequest& request)
             "  \"keypoolsize_hd_internal\": xxxx, (numeric) how many new keys are pre-generated for internal use (used for change outputs, only appears if the wallet is using this feature, otherwise external keys are used)\n"
             "  \"unlocked_until\": ttt,           (numeric) the timestamp in seconds since epoch (midnight Jan 1 1970 GMT) that the wallet is unlocked for transfers, or 0 if the wallet is locked\n"
             "  \"paytxfee\": x.xxxx,              (numeric) the transaction fee configuration, set in " + CURRENCY_UNIT + "/kB\n"
-            "  \"hdseedid\": \"<hash160>\"          (string, optional) the Hash160 of the HD seed (only present when HD is enabled)\n"
+            "  \"hdseedid\": \"<hash160>\"          (string, optional) HD seed identifier. BIP44 uses a domain-separated digest of the raw seed; legacy HD uses the seed public-key Hash160.\n"
             "  \"hdmasterkeyid\": \"<hash160>\"     (string, optional) alias for hdseedid retained for backwards-compatibility. Will be removed in V0.18.\n"
             "}\n"
             "\nExamples:\n"
@@ -3077,10 +3537,14 @@ UniValue fundrawtransaction(const JSONRPCRequest& request)
         throw std::runtime_error(
                             "fundrawtransaction \"hexstring\" ( options )\n"
                             "\nAdd inputs to a transaction until it has enough in value to meet its out value.\n"
-                            "This will not modify existing inputs, and will add at most one change output to the outputs.\n"
+                            "This will not modify existing inputs, and will add at most one change output to the outputs,\n"
+                            "plus a pin (-pqpinamount of RVN) for each post-quantum address the outputs pay an asset to without paying it RVN.\n"
                             "No existing outputs will be modified unless \"subtractFeeFromOutputs\" is specified.\n"
                             "Note that inputs which were signed may need to be resigned after completion since in/outputs have been added.\n"
                             "The inputs added will not be signed, use signrawtransaction for that.\n"
+                            "It adds no signer: a protected asset input also needs an RVN input from its holder's PQ address, which the caller must add\n"
+                            "(a pin can only be spent together with every remaining asset of its batch).\n"
+                            "Coins at a P2AH are not chosen, even with includeWatching: they can't move without owner tokens.\n"
                             "Note that all existing inputs must have their previous output transaction be in the wallet.\n"
                             "Note that all inputs selected must be of standard form and P2SH scripts must be\n"
                             "in the wallet using importaddress or addmultisigaddress (to calculate fees).\n"
@@ -3512,6 +3976,7 @@ extern UniValue abortrescan(const JSONRPCRequest& request); // in rpcdump.cpp
 extern UniValue dumpprivkey(const JSONRPCRequest& request); // in rpcdump.cpp
 extern UniValue importprivkey(const JSONRPCRequest& request);
 extern UniValue importaddress(const JSONRPCRequest& request);
+extern UniValue removewatchonly(const JSONRPCRequest& request);
 extern UniValue importpubkey(const JSONRPCRequest& request);
 extern UniValue dumpwallet(const JSONRPCRequest& request);
 extern UniValue getmasterkeyinfo(const JSONRPCRequest& request);
@@ -3542,6 +4007,14 @@ static const CRPCCommand commands[] =
     { "wallet",             "getmasterkeyinfo",         &getmasterkeyinfo,         {} },
     { "wallet",             "getmywords",               &getmywords,                        {} },
     { "wallet",             "getnewaddress",            &getnewaddress,            {"account"} },
+    { "wallet",             "getnewpqaddress",          &getnewpqaddress,          {"account"} },
+    { "wallet",             "getpqpubkey",              &getpqpubkey,              {"pqaddress"} },
+    { "wallet",             "createpqscriptaddress",    &createpqscriptaddress,    {"witness_script"} },
+    { "wallet",             "importpqscript",           &importpqscript,           {"witness_script", "label"} },
+    { "wallet",             "addpqmultisigaddress",     &addpqmultisigaddress,     {"nrequired", "keys", "label"} },
+    { "wallet",             "recoverpqkeys",            &recoverpqkeys,            {"start_index", "end_index", "start_height", "stop_height"} },
+    { "wallet",             "getnewpqassetaddress",     &getnewpqassetaddress,     {"account"} },
+    { "wallet",             "listpqassetaddresses",     &listpqassetaddresses,     {} },
     { "wallet",             "getrawchangeaddress",      &getrawchangeaddress,      {} },
     { "wallet",             "getreceivedbyaccount",     &getreceivedbyaccount,     {"account","minconf"} },
     { "wallet",             "getreceivedbyaddress",     &getreceivedbyaddress,     {"address","minconf"} },
@@ -3552,6 +4025,7 @@ static const CRPCCommand commands[] =
     { "wallet",             "importprivkey",            &importprivkey,            {"privkey","label","rescan"} },
     { "wallet",             "importwallet",             &importwallet,             {"filename"} },
     { "wallet",             "importaddress",            &importaddress,            {"address","label","rescan","p2sh"} },
+    { "wallet",             "removewatchonly",           &removewatchonly,           {"address"} },
     { "wallet",             "importprunedfunds",        &importprunedfunds,        {"rawtransaction","txoutproof"} },
     { "wallet",             "importpubkey",             &importpubkey,             {"pubkey","label","rescan"} },
     { "wallet",             "keypoolrefill",            &keypoolrefill,            {"newsize"} },

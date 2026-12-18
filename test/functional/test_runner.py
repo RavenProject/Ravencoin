@@ -66,6 +66,40 @@ EXTENDED_SCRIPTS = [
     'feature_fee_estimation.py',
     # vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv Tests less than 5m vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
     'feature_dbcrash.py',
+    'feature_asset_dbcrash.py',
+    'feature_asset_dbcrash_transfer.py',
+    'feature_asset_db_missing_block.py',
+    'feature_asset_verifydb_sameblock.py',
+    'feature_transfer_mempool_reorg.py',
+    'feature_mempool_clear_reissue.py',
+    'feature_mempool_reissue_restart.py',
+    'feature_transfer_sidebranch.py',
+    'feature_pq_asset_anchor.py',
+    'feature_addressindex_orphan_rows.py',
+    'feature_addressindex_differential.py',
+    'feature_rip25_persistence.py',
+    'feature_rip25_rpc_matrix.py',
+    'feature_rip25_network.py',
+    'feature_mineable_rules.py',
+    'feature_rip25_model.py',
+    'feature_rip25_rejects.py',
+    'feature_rip25_mixed_versions.py',
+    'feature_chain_accumulator.py',
+    'feature_asset_rapid_transfers.py',
+    'feature_assetauth_typed_null_data_gate.py',
+    'feature_pq_asset_authority_selection.py',
+    'feature_pq_asset_source_rpc.py',
+    'feature_pq_asset_wallet_ownership.py',
+    'feature_restricted_dbcrash.py',
+    'feature_restricted_verifydb.py',
+    'feature_restricted_verifydb_root.py',
+    'feature_restricted_verifydb_freeze.py',
+    'feature_restricted_verifydb_global.py',
+    'feature_restricted_verifydb_verifier.py',
+    'feature_restricted_root_cache.py',
+    'feature_restricted_root_split.py',
+    'feature_restricted_root_prefix_split.py',
+    'feature_reissue_mempool_block_split.py',
 ]
 
 BASE_SCRIPTS= [
@@ -82,11 +116,35 @@ BASE_SCRIPTS= [
     'wallet_create_tx.py',
     # vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv Tests less than 30s vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
     'feature_rewards.py',
+    'feature_rewards_restart.py',
+    'wallet_pq_recovery.py',
+    'wallet_restricted_multiwallet.py',
     'wallet_basic.py',
+    'wallet_mnemonic_rescan.py',
     'mempool_limit.py',
     'feature_assets.py',
+    'wallet_asset_multiwallet.py',
+    'feature_mineable_assets.py',
+    'feature_assetauth.py',
+    'feature_assetauth_fixes.py',
+    'feature_assetauth_crossfix.py',
+    'feature_assetauth_restricted_p2ah.py',
+    'feature_assetauth_stress.py',
+    'feature_pq_script.py',
+    'feature_p2ah_chains.py',
+    'feature_rip25_attacks.py',
+    'feature_rewards_rip25.py',
+    'feature_rip25_malformed.py',
+    'feature_rip25_activation_order.py',
+    'feature_rip25_wallet_states.py',
     'feature_messaging.py',
+    'wallet_messaging_multiwallet.py',
     'feature_assets_reorg.py',
+    'feature_asset_activation_reorg.py',
+    'feature_pq_activation_reorg_sigops.py',
+    'feature_transfer_script_reorg.py',
+    'feature_rip5_activation_reorg.py',
+    'feature_enforced_coinbase_activation.py',
     'feature_assets_mempool.py',
     'feature_restricted_assets.py',
     'feature_raw_restricted_assets.py',
@@ -100,6 +158,7 @@ BASE_SCRIPTS= [
     # vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv Tests less than 15s vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
     'rpc_rawtransaction.py',
     'rpc_addressindex.py',
+    'feature_addressindex_flush.py',
     'wallet_dump.py',
     'mempool_persist.py',
     'rpc_timestampindex.py',
@@ -112,6 +171,7 @@ BASE_SCRIPTS= [
     'wallet_groups.py',
     'rpc_blockchain.py',
     'p2p_feefilter.py',
+    'p2p_orphan_processing.py',
     'p2p_leak.py',
     'feature_versionbits_warning.py',
     'rpc_spentindex.py',
@@ -123,10 +183,21 @@ BASE_SCRIPTS= [
     'wallet_listtransactions.py',
     'feature_minchainwork.py',
     'wallet_encryption.py',
+    'wallet_encryption_rewrite.py',
+    'feature_chainstate_ahead.py',
     'feature_listmyassets.py',
     'mempool_reorg.py',
     'rpc_txoutproof.py',
     'feature_reindex.py',
+    'feature_reindex_kill.py',
+    'feature_spentindex_reorg.py',
+    'feature_pq_anchor_bind.py',
+    'feature_rip25_long_chains.py',
+    'feature_p2ah_issue_chain.py',
+    'feature_p2ah_restricted_chains.py',
+    'feature_pq_anchor_poisoning.py',
+    'feature_pq_pin_wallet.py',
+    'feature_pq_auth_chain.py',
     'rpc_decodescript.py',
     'wallet_keypool.py',
     'rpc_setban.py',
@@ -226,6 +297,7 @@ def main():
     parser.add_argument('--loop', type=int, metavar='n', default=1, help='Run(loop) the tests n number of times.')
     parser.add_argument('--onlyextended', action='store_true', help='Run only the extended test suite.')
     parser.add_argument('--quiet',  action='store_true', help='Only print results summary and failure logs.')
+    parser.add_argument('--require-tests', action='store_true', help='Fail if any named test is absent, unavailable, or skipped.')
     parser.add_argument('--tmpdirprefix', metavar='', default=tempfile.gettempdir(), help='Root directory for data.')
 
 
@@ -241,6 +313,14 @@ def main():
     # args to be passed on always start with two dashes; tests are the remaining unknown args
     tests = [arg for arg in unknown_args if arg[:2] != "--"]
     pass_on_args = [arg for arg in unknown_args if arg[:2] == "--"]
+    if args.require_tests:
+        if not tests:
+            parser.error('--require-tests needs explicit test script names')
+        if (args.exclude or args.filter or args.extended or args.onlyextended or
+                args.list or args.help):
+            parser.error('--require-tests must execute all named tests without filters')
+        if args.loop != 1 or args.jobs < 1:
+            parser.error('--require-tests needs one loop and a positive job count')
 
     # Read config generated by configure.
     config = configparser.ConfigParser()
@@ -262,7 +342,7 @@ def main():
         # https://github.com/bitcoin/bitcoin/commit/d52802551752140cf41f0d9a225a43e84404d3e9
         # https://github.com/bitcoin/bitcoin/pull/5677#issuecomment-136646964
         print("Tests currently disabled on Windows by default. Use --force option to enable")
-        sys.exit(0)
+        sys.exit(1 if args.require_tests else 0)
 
     # Check that the build was configured with wallet, utils, and ravend
     enable_wallet = config["components"].getboolean("ENABLE_WALLET")
@@ -271,7 +351,7 @@ def main():
     if not (enable_wallet and enable_cli and enable_ravend):
         print("No functional tests to run. Wallet, utils, and ravend must all be enabled")
         print("Rerun `configure` with --enable-wallet, --with-cli and --with-daemon and rerun make")
-        sys.exit(0)
+        sys.exit(1 if args.require_tests else 0)
 
     # Loop the running of tests
     for i in range(0, args.loop):
@@ -301,6 +381,9 @@ def main():
                 if script in ALL_SCRIPTS:
                     test_list.append(script)
                 else:
+                    if args.require_tests:
+                        print("Required test '{}' is not in the functional test list.".format(test))
+                        sys.exit(1)
                     print("{}WARNING!{} Test '{}' not found in full test list.".format(BOLD[1], BOLD[0], test))
         elif args.extended:
             # Include extended tests
@@ -326,7 +409,7 @@ def main():
         if not test_list:
             print("No valid test scripts specified. Check that your test is in one "
                   "of the test lists in test_runner.py, or run test_runner.py with no arguments to run all tests")
-            sys.exit(0)
+            sys.exit(1 if args.require_tests else 0)
 
         if args.help:
             # Print help for test_runner.py, then print help of the first script (with args removed) and exit.
@@ -356,11 +439,12 @@ def main():
             args=pass_on_args,
             combined_logs_len=args.combinedlogslen,
             failfast=args.failfast,
-            last_loop=last_loop
+            last_loop=last_loop,
+            required_tests=args.require_tests
         )
 
 
-def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, use_term_control, jobs=1, enable_coverage=False, args=None, combined_logs_len=0, failfast=False, last_loop=False):
+def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, use_term_control, jobs=1, enable_coverage=False, args=None, combined_logs_len=0, failfast=False, last_loop=False, required_tests=False):
     # Warn if ravend is already running (unix only)
     if args is None:
         args = []
@@ -420,7 +504,8 @@ def run_tests(test_list, src_dir, build_dir, exeext, tmpdir, use_term_control, j
         tmpdir=tmpdir,
         use_term_control=use_term_control,
         test_list=test_list,
-        flags=flags
+        flags=flags,
+        required_tests=required_tests
     )
 
     start_time = time.time()
@@ -511,7 +596,7 @@ class TestHandler:
     Trigger the test scripts passed in via the list.
     """
 
-    def __init__(self, num_tests_parallel, tests_dir, tmpdir, use_term_control, test_list=None, flags=None):
+    def __init__(self, num_tests_parallel, tests_dir, tmpdir, use_term_control, test_list=None, flags=None, required_tests=False):
         assert(num_tests_parallel >= 1)
         self.num_jobs = num_tests_parallel
         self.tests_dir = tests_dir
@@ -519,6 +604,7 @@ class TestHandler:
         self.use_term_control = use_term_control
         self.test_list = test_list
         self.flags = flags
+        self.required_tests = required_tests
         self.num_running = 0
         self.jobs = []
 
@@ -570,7 +656,7 @@ class TestHandler:
                         clear_line = '\r' + (' ' * dot_count) + '\r'
                         print(clear_line, end='', flush=True)
 
-                    return TestResult(name, status, int(time.time() - start_time)), test_dir, stdout, stderr
+                    return TestResult(name, status, int(time.time() - start_time), self.required_tests), test_dir, stdout, stderr
             if self.use_term_control:
                 print('.', end='', flush=True)
             dot_count += 1
@@ -586,10 +672,11 @@ class TestHandler:
             p.wait()
 
 class TestResult:
-    def __init__(self, name, status, result_time):
+    def __init__(self, name, status, result_time, required=False):
         self.name = name
         self.status = status
         self.time = result_time
+        self.required = required
         self.padding = 0
 
     def sort_key(self):
@@ -618,7 +705,7 @@ class TestResult:
 
     @property
     def was_successful(self):
-        return self.status != "Failed"
+        return self.status == "Passed" if self.required else self.status != "Failed"
 
 
 def check_script_prefixes():
@@ -649,7 +736,9 @@ def check_script_list(src_dir):
     python_files = set([t for t in os.listdir(script_dir) if t[-3:] == ".py"])
     missed_tests = list(python_files - set(map(lambda x: x.split()[0], ALL_SCRIPTS + NON_SCRIPTS + SKIPPED_TESTS)))
     if len(missed_tests) != 0:
-        print("%sWARNING!%s The following scripts are not being run:\n%s \nCheck the test lists in test_runner.py." % (BOLD[1], BOLD[0], "\n".join(missed_tests)))
+        print("%sERROR!%s The following scripts are not being run:\n%s \nCheck the test lists in test_runner.py." % (BOLD[1], BOLD[0], "\n".join(missed_tests)))
+        # A test that is never run is a gate that silently passes. Refuse to continue.
+        sys.exit(1)
 
 
 def get_cpu_count():

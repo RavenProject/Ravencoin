@@ -14,6 +14,7 @@ from .mininode import CTransaction, CTxOut, sha256, hash256, uint256_from_str, s
 from binascii import hexlify
 from .bignum import bn2vch
 import hashlib
+from .ripemd160 import ripemd160 as _ripemd160
 import struct
 
 import sys
@@ -31,7 +32,7 @@ _opcode_instances = []
 
 
 def hash160(s):
-    return hashlib.new('ripemd160', sha256(s)).digest()
+    return _ripemd160(sha256(s))
 
 
 class CScriptOp(int):

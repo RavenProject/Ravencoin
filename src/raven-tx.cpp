@@ -243,12 +243,9 @@ static void MutateTxAddInput(CMutableTransaction& tx, const std::string& strInpu
     // Deprecated with RIP2 implementation
     //    static const unsigned int maxVout = MAX_BLOCK_WEIGHT / (WITNESS_SCALE_FACTOR * minTxOutSz);
 
-    unsigned int maxVout = 0;
-    if (fAssetsIsActive) {
-        maxVout = MAX_BLOCK_WEIGHT_RIP2 / (WITNESS_SCALE_FACTOR * minTxOutSz);
-    } else {
-        maxVout = MAX_BLOCK_WEIGHT / (WITNESS_SCALE_FACTOR * minTxOutSz);
-    }
+    // R-01: deterministic RIP2-era bound (the old latch was never set in this
+    // offline tool and depended on process state).
+    unsigned int maxVout = MAX_BLOCK_WEIGHT_RIP2 / (WITNESS_SCALE_FACTOR * minTxOutSz);
 
     // extract and validate vout
     std::string strVout = vStrInputParts[1];
@@ -644,14 +641,27 @@ static void MutateTxSign(CMutableTransaction& tx, const std::string& flagStr)
         SignatureData sigdata;
         // Only sign SIGHASH_SINGLE if there's a corresponding output:
         if (!fHashSingle || (i < mergedTx.vout.size()))
-            ProduceSignature(MutableTransactionSignatureCreator(&keystore, &mergedTx, i, amount, nHashType), prevPubKey, sigdata);
+            ProduceSignature(MutableTransactionSignatureCreator(
+                                 &keystore, &mergedTx, i, amount, nHashType,
+                                 GetParams().GetConsensus().pqSignatureContext),
+                             prevPubKey, sigdata);
 
         // ... and merge in other signatures:
         for (const CTransaction& txv : txVariants)
-            sigdata = CombineSignatures(prevPubKey, MutableTransactionSignatureChecker(&mergedTx, i, amount), sigdata, DataFromTransaction(txv, i));
+            sigdata = CombineSignatures(
+                prevPubKey,
+                MutableTransactionSignatureChecker(
+                    &mergedTx, i, amount,
+                    GetParams().GetConsensus().pqSignatureContext),
+                sigdata, DataFromTransaction(txv, i));
         UpdateTransaction(mergedTx, i, sigdata);
 
-        if (!VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, MutableTransactionSignatureChecker(&mergedTx, i, amount)))
+        if (!VerifyScript(
+                txin.scriptSig, prevPubKey, &txin.scriptWitness,
+                STANDARD_SCRIPT_VERIFY_FLAGS,
+                MutableTransactionSignatureChecker(
+                    &mergedTx, i, amount,
+                    GetParams().GetConsensus().pqSignatureContext)))
             fComplete = false;
     }
 

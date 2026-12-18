@@ -41,13 +41,13 @@ QList<MyRestrictedAssetRecord> MyRestrictedAssetRecord::decomposeTransaction(con
         const CTxOut &txout = wtx.tx->vout[i];
         isminetype mine = ISMINE_NO;
 
-        if (txout.scriptPubKey.IsNullAssetTxDataScript()) {
+        if (txout.scriptPubKey.IsNullAssetTxDataScript(true)) {
             CNullAssetTxData data;
             std::string address;
             if (!AssetNullDataFromScript(txout.scriptPubKey, data, address)) {
                 continue;
             }
-            mine = IsMine(*wallet, DecodeDestination(address));
+            mine = GetRestrictedAddressOwnership(*wallet, address);
             if (mine & ISMINE_ALL) {
                 MyRestrictedAssetRecord sub(hash, nTime);
                 sub.involvesWatchAddress = mine & ISMINE_SPENDABLE ? false : true;

@@ -8,6 +8,7 @@
 #include <assets/assets.h>
 #include <validation.h>
 #include "script/standard.h"
+#include "hash.h"
 
 #include "pubkey.h"
 #include "script/script.h"
@@ -34,11 +35,16 @@ const char* GetTxnOutputType(txnouttype t)
     case TX_RESTRICTED_ASSET_DATA: return "nullassetdata";
     case TX_WITNESS_V0_KEYHASH: return "witness_v0_keyhash";
     case TX_WITNESS_V0_SCRIPTHASH: return "witness_v0_scripthash";
+    case TX_WITNESS_V2_PQ_KEYHASH: return "witness_v2_pq_keyhash";
+    case TX_WITNESS_V3_PQ_SCRIPTHASH: return "witness_v3_pq_scripthash";
 
     /** RVN START */
     case TX_NEW_ASSET: return ASSET_NEW_STRING;
     case TX_TRANSFER_ASSET: return ASSET_TRANSFER_STRING;
     case TX_REISSUE_ASSET: return ASSET_REISSUE_STRING;
+    case TX_ISSUE_MINEABLE: return "issuemineable";
+    case TX_REISSUE_MINEABLE: return "reissuemineable";
+    case TX_ASSET_AUTH: return "assetauth";
     /** RVN END */
     }
     return nullptr;
@@ -72,6 +78,16 @@ bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, std::vector<std::v
         return true;
     }
     /** RVN START */
+    // Pay-to-asset-hash (P2AH): native witness v4, OP_4 <32-byte SHA256(preimage)>.
+    // Assets held by a P2AH use the protected OP_1 OP_4 asset form and are
+    // classified as asset scripts below.
+    if (scriptPubKey.IsPayToAssetAuthHash()) {
+        typeRet = TX_ASSET_AUTH;
+        std::vector<unsigned char> hashBytes(scriptPubKey.begin()+2, scriptPubKey.begin()+34);
+        vSolutionsRet.push_back(hashBytes);
+        return true;
+    }
+
     int nType = 0;
     bool fIsOwner = false;
     if (scriptPubKey.IsAssetScript(nType, fIsOwner)) {
@@ -92,6 +108,18 @@ bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, std::vector<std::v
         }
         if (witnessversion == 0 && witnessprogram.size() == 32) {
             typeRet = TX_WITNESS_V0_SCRIPTHASH;
+            vSolutionsRet.push_back(witnessprogram);
+            return true;
+        }
+        // RIP-25: Witness v2 programs are 32-byte hashes of hybrid PQ keys
+        if (witnessversion == 2 && witnessprogram.size() == 32) {
+            typeRet = TX_WITNESS_V2_PQ_KEYHASH;
+            vSolutionsRet.push_back(witnessprogram);
+            return true;
+        }
+        // RIP-25: witness v3 programs are SHA256 of a post-quantum witness script
+        if (witnessversion == 3 && witnessprogram.size() == 32) {
+            typeRet = TX_WITNESS_V3_PQ_SCRIPTHASH;
             vSolutionsRet.push_back(witnessprogram);
             return true;
         }
@@ -116,8 +144,13 @@ bool Solver(const CScript& scriptPubKey, txnouttype& typeRet, std::vector<std::v
         typeRet = TX_RESTRICTED_ASSET_DATA;
 
         if (scriptPubKey.size() >= 23 && scriptPubKey[1] != OP_RESERVED) {
-            std::vector<unsigned char> hashBytes(scriptPubKey.begin() + 2, scriptPubKey.begin() + 22);
-            vSolutionsRet.push_back(hashBytes);
+            if (scriptPubKey[1] == 0x14) {
+                std::vector<unsigned char> hashBytes(scriptPubKey.begin() + 2, scriptPubKey.begin() + 22);
+                vSolutionsRet.push_back(hashBytes);
+            } else if (scriptPubKey[1] == 0x15 && scriptPubKey.size() >= 24) {
+                std::vector<unsigned char> typedBytes(scriptPubKey.begin() + 2, scriptPubKey.begin() + 23);
+                vSolutionsRet.push_back(typedBytes);
+            }
         }
         return true;
     }
@@ -234,14 +267,27 @@ bool ExtractDestination(const CScript& scriptPubKey, CTxDestination& addressRet)
         addressRet = CScriptID(uint160(vSolutions[0]));
         return true;
     /** RVN START */
-    } else if (whichType == TX_NEW_ASSET || whichType == TX_REISSUE_ASSET || whichType == TX_TRANSFER_ASSET) {
+    } else if (whichType == TX_ASSET_AUTH) {
+        addressRet = CAssetAuthID(uint256(vSolutions[0]));
+        return true;
+    } else if (whichType == TX_NEW_ASSET || whichType == TX_REISSUE_ASSET || whichType == TX_TRANSFER_ASSET
+               || whichType == TX_ISSUE_MINEABLE || whichType == TX_REISSUE_MINEABLE) {
+        // Classical and protected (OP_1 OP_1 / OP_1 OP_3 / OP_1 OP_4) asset
+        // outputs are all recorded under the 20-byte holder ID in bytes 3..23.
         addressRet = CKeyID(uint160(vSolutions[0]));
         return true;
     } else if (whichType == TX_RESTRICTED_ASSET_DATA) {
-        if (vSolutions.size()) {
-            addressRet = CKeyID(uint160(vSolutions[0]));
-            return true;
-        }
+        return NullAssetDataDestinationFromScript(scriptPubKey, addressRet);
+    } else if (whichType == TX_WITNESS_V2_PQ_KEYHASH) {
+        uint256 wp;
+        memcpy(wp.begin(), vSolutions[0].data(), 32);
+        addressRet = WitnessV2PQDestination(wp);
+        return true;
+    } else if (whichType == TX_WITNESS_V3_PQ_SCRIPTHASH) {
+        uint256 sh;
+        memcpy(sh.begin(), vSolutions[0].data(), 32);
+        addressRet = WitnessV3PQScriptDestination(sh);
+        return true;
     }
      /** RVN END */
     // Multisig txns have more than one address...
@@ -313,6 +359,24 @@ public:
         *script << OP_HASH160 << ToByteVector(scriptID) << OP_EQUAL;
         return true;
     }
+
+    bool operator()(const WitnessV2PQDestination &dest) const {
+        script->clear();
+        *script << OP_2 << ToByteVector(dest.witnessProgram);
+        return true;
+    }
+
+    bool operator()(const CAssetAuthID &assetAuthID) const {
+        script->clear();
+        *script << OP_4 << ToByteVector(assetAuthID);
+        return true;
+    }
+
+    bool operator()(const WitnessV3PQScriptDestination &dest) const {
+        script->clear();
+        *script << OP_3 << ToByteVector(dest.scriptHash);
+        return true;
+    }
 };
 } // namespace
 
@@ -341,8 +405,99 @@ namespace
             *script << OP_RVN_ASSET << ToByteVector(scriptID);
             return true;
         }
+
+        bool operator()(const WitnessV2PQDestination &) const {
+            script->clear();
+            return false;
+        }
+
+        bool operator()(const WitnessV3PQScriptDestination &) const {
+            script->clear();
+            return false;
+        }
+
+        bool operator()(const CAssetAuthID &assetAuthID) const {
+            script->clear();
+            std::vector<unsigned char> payload;
+            payload.push_back(static_cast<unsigned char>(NullAssetDataDestType::P2AH));
+            payload.insert(payload.end(), assetAuthID.begin(), assetAuthID.end());
+            *script << OP_RVN_ASSET << ToByteVector(payload);
+            return true;
+        }
     };
 } // namespace
+
+uint160 AssetAuthIndexHash(const CScript& p2ahScript)
+{
+    if (!p2ahScript.IsPayToAssetAuthHash())
+        return uint160();
+    return Hash160(p2ahScript.begin() + 2, p2ahScript.begin() + 34);
+}
+
+std::string AssetAuthIndexLabel(const uint160& indexHash)
+{
+    return "p2ah-index:" + indexHash.GetHex();
+}
+
+bool NullAssetDataScriptUsesTypedDestination(const CScript& scriptPubKey)
+{
+    return scriptPubKey.IsTypedNullAssetTxDataScript();
+}
+
+size_t NullAssetTxDataPayloadOffset(const CScript& scriptPubKey)
+{
+    // Decoder only: callers decide whether the typed form is active.
+    if (!scriptPubKey.IsNullAssetTxDataScript(true))
+        return 0;
+    if (scriptPubKey[1] == 0x14)
+        return NULL_ASSET_DATA_PAYLOAD_OFFSET_LEGACY;
+    if (scriptPubKey[1] == 0x15)
+        return NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED;
+    if (scriptPubKey[1] == 0x21)
+        return NULL_ASSET_DATA_PAYLOAD_OFFSET_TYPED32;
+    return 0;
+}
+
+bool NullAssetDataDestinationFromScript(const CScript& scriptPubKey, CTxDestination& dest)
+{
+    // Decoder only: callers decide whether the typed form is active.
+    if (!scriptPubKey.IsNullAssetTxDataScript(true))
+        return false;
+
+    if (scriptPubKey[1] == 0x14) {
+        if (scriptPubKey.size() < 22)
+            return false;
+        dest = CKeyID(uint160(std::vector<unsigned char>(scriptPubKey.begin() + 2, scriptPubKey.begin() + 22)));
+        return true;
+    }
+
+    // Typed push33: a 32-byte P2AH identity
+    if (scriptPubKey[1] == 0x21) {
+        if (scriptPubKey.size() < 35 || static_cast<NullAssetDataDestType>(scriptPubKey[2]) != NullAssetDataDestType::P2AH)
+            return false;
+        dest = CAssetAuthID(uint256(std::vector<unsigned char>(scriptPubKey.begin() + 3, scriptPubKey.begin() + 35)));
+        return true;
+    }
+
+    if (scriptPubKey[1] != 0x15 || scriptPubKey.size() < 23)
+        return false;
+
+    const uint8_t nType = scriptPubKey[2];
+    const uint160 hash(std::vector<unsigned char>(scriptPubKey.begin() + 3, scriptPubKey.begin() + 23));
+    switch (static_cast<NullAssetDataDestType>(nType)) {
+        case NullAssetDataDestType::P2PKH:
+            dest = CKeyID(hash);
+            return true;
+        case NullAssetDataDestType::P2SH:
+            dest = CScriptID(hash);
+            return true;
+        case NullAssetDataDestType::P2AH:
+            // P2AH identities are 32 bytes and use the push33 form
+            return false;
+        default:
+            return false;
+    }
+}
 
 CScript GetScriptForDestination(const CTxDestination& dest)
 {
@@ -399,6 +554,33 @@ CScript GetScriptForWitness(const CScript& redeemscript)
     return ret;
 }
 
+CScript GetScriptForWitnessV2PQ(const uint256& witnessProgram)
+{
+    CScript ret;
+    ret << OP_2 << ToByteVector(witnessProgram);
+    return ret;
+}
+
+CScript GetScriptForWitnessV3PQScript(const CScript& witnessScript)
+{
+    uint256 hash;
+    CSHA256().Write(witnessScript.data(), witnessScript.size()).Finalize(hash.begin());
+    CScript ret;
+    ret << OP_3 << ToByteVector(hash);
+    return ret;
+}
+
 bool IsValidDestination(const CTxDestination& dest) {
     return dest.which() != 0;
+}
+
+bool IsSupportedAssetDestination(const CTxDestination& dest)
+{
+    return boost::get<CKeyID>(&dest) != nullptr || boost::get<CAssetAuthID>(&dest) != nullptr;
+}
+
+bool IsSupportedNullAssetDestination(const CTxDestination& dest)
+{
+    return boost::get<CKeyID>(&dest) != nullptr || boost::get<CScriptID>(&dest) != nullptr ||
+           boost::get<CAssetAuthID>(&dest) != nullptr;
 }

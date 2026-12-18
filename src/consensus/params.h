@@ -7,6 +7,7 @@
 #ifndef RAVEN_CONSENSUS_PARAMS_H
 #define RAVEN_CONSENSUS_PARAMS_H
 
+#include "consensus/rip25.h"
 #include "uint256.h"
 #include <map>
 #include <string>
@@ -21,7 +22,11 @@ enum DeploymentPos
     DEPLOYMENT_TRANSFER_SCRIPT_SIZE,
     DEPLOYMENT_ENFORCE_VALUE,
     DEPLOYMENT_COINBASE_ASSETS,
-    DEPLOYMENT_TRANSFER_OVERFLOW,   // Deployment of asset transfer qty overflow check   
+    DEPLOYMENT_TRANSFER_OVERFLOW,   // Deployment of asset transfer qty overflow check
+    DEPLOYMENT_PQ_HYBRID, // Deployment of RIP-25: Post-Quantum Hybrid Signatures (ML-DSA-44)
+    DEPLOYMENT_PQ_ASSETS, // Dependent RIP-25 asset ownership deployment
+    DEPLOYMENT_MINEABLE_ASSETS,     // G-PoW mineable asset accrual and coinbase claims
+    DEPLOYMENT_P2AH, // Deployment of pay-to-asset-hash (P2AH)
     // DEPLOYMENT_CSV, // Deployment of BIP68, BIP112, and BIP113.
 //    DEPLOYMENT_SEGWIT, // Deployment of BIP141, BIP143, and BIP147.
     // NOTE: Also add new deployments to VersionBitsDeploymentInfo in versionbits.cpp
@@ -79,6 +84,8 @@ struct Params {
     uint256 defaultAssumeValid;
     bool nSegwitEnabled;
     bool nCSVEnabled;
+    bool nPQHybridEnabled; // RIP-25: Post-Quantum Hybrid Signatures
+    PQSignatureContext pqSignatureContext{};
     int nHeightHeaderCheckActivation;
 };
 } // namespace Consensus

@@ -6,7 +6,11 @@
 
 #include "txmempool.h"
 
+#include "assets/anchorbind.h"
+#include "assets/authchain.h"
+#include "consensus/authchain.h"
 #include "consensus/consensus.h"
+#include "consensus/pqanchorbind.h"
 #include "consensus/tx_verify.h"
 #include "consensus/validation.h"
 #include "validation.h"
@@ -453,8 +457,16 @@ void CTxMemPool::addAddressIndex(const CTxMemPoolEntry &entry, const CCoinsViewC
                 std::string assetName;
                 CAmount assetAmount;
                 if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount)) {
-                    CMempoolAddressDeltaKey key(1, hashBytes, assetName, txhash, j, 1);
+                    const int indexType = 1;
+                    CMempoolAddressDeltaKey key(indexType, hashBytes, assetName, txhash, j, 1);
                     CMempoolAddressDelta delta(entry.GetTime(), assetAmount * -1, input.prevout.hash, input.prevout.n);
+                    mapAddress.insert(std::make_pair(key, delta));
+                    inserted.push_back(key);
+                } else if (prevout.scriptPubKey.IsPayToAssetAuthHash()) {
+                    // Direct P2AH spend
+                    uint160 p2ahHash = AssetAuthIndexHash(prevout.scriptPubKey);
+                    CMempoolAddressDeltaKey key(3, p2ahHash, RVN, txhash, j, 1);
+                    CMempoolAddressDelta delta(entry.GetTime(), prevout.nValue * -1, input.prevout.hash, input.prevout.n);
                     mapAddress.insert(std::make_pair(key, delta));
                     inserted.push_back(key);
                 }
@@ -490,8 +502,16 @@ void CTxMemPool::addAddressIndex(const CTxMemPoolEntry &entry, const CCoinsViewC
                 CAmount assetAmount;
                 if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount)) {
                     std::pair<addressDeltaMap::iterator, bool> ret;
-                    CMempoolAddressDeltaKey key(1, hashBytes, assetName, txhash, k, 0);
+                    const int indexType = 1;
+                    CMempoolAddressDeltaKey key(indexType, hashBytes, assetName, txhash, k, 0);
                     mapAddress.insert(std::make_pair(key, CMempoolAddressDelta(entry.GetTime(), assetAmount)));
+                    inserted.push_back(key);
+                } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
+                    // Direct P2AH receive
+                    uint160 p2ahHash = AssetAuthIndexHash(out.scriptPubKey);
+                    std::pair<addressDeltaMap::iterator, bool> ret;
+                    CMempoolAddressDeltaKey key(3, p2ahHash, RVN, txhash, k, 0);
+                    mapAddress.insert(std::make_pair(key, CMempoolAddressDelta(entry.GetTime(), out.nValue)));
                     inserted.push_back(key);
                 }
             }
@@ -571,6 +591,12 @@ void CTxMemPool::addSpentIndex(const CTxMemPoolEntry &entry, const CCoinsViewCac
         } else if (prevout.scriptPubKey.IsPayToPublicKey()) {
             addressHash = Hash160(prevout.scriptPubKey.begin()+1, prevout.scriptPubKey.end()-1);
             addressType = 1;
+        } else if (AreAssetsDeployed() && prevout.scriptPubKey.IsPayToAssetAuthHash()) {
+            /** RVN START */
+            // Track spends of direct P2AH outputs under Hash160 of the P2AH program
+            addressHash = AssetAuthIndexHash(prevout.scriptPubKey);
+            addressType = 3;
+            /** RVN END */
         } else {
             addressHash.SetNull();
             addressType = 0;
@@ -787,11 +813,15 @@ void CTxMemPool::removeRecursive(const CTransaction &origTx, MemPoolRemovalReaso
     }
 }
 
-void CTxMemPool::removeForReorg(const CCoinsViewCache *pcoins, unsigned int nMemPoolHeight, int flags)
+void CTxMemPool::removeForReorg(CCoinsViewCache *pcoins, unsigned int nMemPoolHeight,
+                                int flags, bool fPQHybridActive,
+                                const TxAssetDeploymentContext& assetContext,
+                                int pqAssetActivationHeight)
 {
     // Remove transactions spending a coinbase which are now immature and no-longer-final transactions
     LOCK(cs);
     setEntries txToRemove;
+    CCoinsViewMemPool viewMemPool(pcoins, *this);
     for (indexed_transaction_set::const_iterator it = mapTx.begin(); it != mapTx.end(); it++) {
         const CTransaction& tx = it->GetTx();
         LockPoints lp = it->GetLockPoints();
@@ -813,6 +843,68 @@ void CTxMemPool::removeForReorg(const CCoinsViewCache *pcoins, unsigned int nMem
                 }
             }
         }
+        if (!fPQHybridActive && !txToRemove.count(it)) {
+            bool removeForPQRollback = HasPQWitnessV2Output(tx);
+            for (const CTxIn& txin : tx.vin) {
+                if (removeForPQRollback)
+                    break;
+
+                CScript prevScriptPubKey;
+                const indexed_transaction_set::const_iterator parent = mapTx.find(txin.prevout.hash);
+                if (parent != mapTx.end()) {
+                    if (txin.prevout.n >= parent->GetTx().vout.size())
+                        continue;
+                    prevScriptPubKey = parent->GetTx().vout[txin.prevout.n].scriptPubKey;
+                } else {
+                    const Coin& coin = pcoins->AccessCoin(txin.prevout);
+                    if (coin.IsSpent())
+                        continue;
+                    prevScriptPubKey = coin.out.scriptPubKey;
+                }
+
+                removeForPQRollback = SpendsPQWitnessV2Program(txin, prevScriptPubKey);
+            }
+            if (removeForPQRollback)
+                txToRemove.insert(it);
+        }
+        if (pqAssetActivationHeight < 0 && !txToRemove.count(it) &&
+            HasPQOnlyAssetOutput(tx))
+            txToRemove.insert(it);
+        // Same gate as admission's premature-assetauth, against the new tip.
+        if ((pqAssetActivationHeight < 0 || !assetContext.fAssetAuthDeployed) &&
+            !txToRemove.count(it) && HasAssetAuthOutput(tx))
+            txToRemove.insert(it);
+        if (!txToRemove.count(it)) {
+            CValidationState state;
+            bool valid = CheckTransaction(tx, state, true, true, false, &assetContext);
+            if (valid && !assetContext.fAssetsDeployed) {
+                for (const CTxOut& out : tx.vout) {
+                    if (out.scriptPubKey.IsAssetScript()) {
+                        valid = false;
+                        state.Invalid(false, REJECT_INVALID, "bad-txns-contained-asset-when-not-active");
+                        break;
+                    }
+                }
+            }
+            if (!valid) {
+                txToRemove.insert(it);
+                LogPrint(BCLog::MEMPOOL,
+                         "Removing tx %s after reorg contextual validation: %s\n",
+                         tx.GetHash().ToString(), state.GetRejectReason());
+            }
+        }
+        if (pqAssetActivationHeight >= 0 && !txToRemove.count(it)) {
+            // Bound the UTXO cache to one transaction. A shared cache across
+            // the whole mempool could amplify a large reorg into excess RAM.
+            CCoinsViewCache view(&viewMemPool);
+            CValidationState state;
+            if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight, nullptr, AreAssetAuthDeployed())) {
+                txToRemove.insert(it);
+                LogPrint(BCLog::MEMPOOL,
+                         "Removing tx %s after PQ asset reorg validation: %s\n",
+                         tx.GetHash().ToString(), state.GetRejectReason());
+            }
+        }
         if (!validLP) {
             mapTx.modify(it, update_lock_points(lp));
         }
@@ -821,6 +913,65 @@ void CTxMemPool::removeForReorg(const CCoinsViewCache *pcoins, unsigned int nMem
     for (txiter it : txToRemove) {
         CalculateDescendants(it, setAllRemoves);
     }
+    RemoveStaged(setAllRemoves, false, MemPoolRemovalReason::REORG);
+}
+
+void CTxMemPool::removeForAnchorBind(CCoinsViewCache* pcoins, int pqAssetActivationHeight)
+{
+    // The tip index is authoritative once a block connects. A transaction
+    // admitted against an earlier tip can now spend a bound anchor alone or
+    // pay a bound program, and its descendants fall with it.
+    if (!panchorbindcache || pqAssetActivationHeight < 0)
+        return;
+
+    LOCK(cs);
+    setEntries txToRemove;
+    CCoinsViewMemPool viewMemPool(pcoins, *this);
+    for (indexed_transaction_set::const_iterator it = mapTx.begin(); it != mapTx.end(); it++) {
+        const CTransaction& tx = it->GetTx();
+        CCoinsViewCache view(&viewMemPool);
+        std::vector<Coin> coins;
+        AnchorBindInputCoins(tx, view, coins);
+        CValidationState state;
+        if (!CheckPQAnchorBind(tx, coins, *panchorbindcache, pqAssetActivationHeight,
+                               pqAssetActivationHeight, true, state)) {
+            txToRemove.insert(it);
+            LogPrint(BCLog::MEMPOOL, "Removing tx %s: %s\n",
+                     tx.GetHash().ToString(), state.GetRejectReason());
+        }
+    }
+    setEntries setAllRemoves;
+    for (txiter it : txToRemove)
+        CalculateDescendants(it, setAllRemoves);
+    RemoveStaged(setAllRemoves, false, MemPoolRemovalReason::REORG);
+}
+
+void CTxMemPool::removeForAuthChain(CCoinsViewCache* pcoins, int pqAssetActivationHeight)
+{
+    // The tip index is authoritative once a block connects. A deposit that
+    // traced to an anchored owner against the previous tip can now close a loop.
+    if (!pauthchaincache || !panchorbindcache || pqAssetActivationHeight < 0)
+        return;
+
+    LOCK(cs);
+    setEntries txToRemove;
+    CCoinsViewMemPool viewMemPool(pcoins, *this);
+    for (indexed_transaction_set::const_iterator it = mapTx.begin(); it != mapTx.end(); it++) {
+        const CTransaction& tx = it->GetTx();
+        CCoinsViewCache view(&viewMemPool);
+        std::vector<Coin> coins;
+        AnchorBindInputCoins(tx, view, coins);
+        CValidationState state;
+        if (!CheckAuthChain(tx, coins, *pauthchaincache, *panchorbindcache, pqAssetActivationHeight,
+                            pqAssetActivationHeight, true, state)) {
+            txToRemove.insert(it);
+            LogPrint(BCLog::MEMPOOL, "Removing tx %s: %s\n",
+                     tx.GetHash().ToString(), state.GetRejectReason());
+        }
+    }
+    setEntries setAllRemoves;
+    for (txiter it : txToRemove)
+        CalculateDescendants(it, setAllRemoves);
     RemoveStaged(setAllRemoves, false, MemPoolRemovalReason::REORG);
 }
 
@@ -848,13 +999,18 @@ void CTxMemPool::removeConflicts(const CTransaction &tx)
 void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight)
 {
     ConnectedBlockAssetData connectedBlockAssetData;
-    removeForBlock(vtx, nBlockHeight, connectedBlockAssetData);
+    removeForBlock(vtx, nBlockHeight, connectedBlockAssetData,
+                   IsTransferOverflowCheckDeployed(), false);
 }
 
 /**
  * Called when a block is connected. Removes from mempool and updates the miner fee estimator.
  */
-void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigned int nBlockHeight, ConnectedBlockAssetData& connectedBlockData)
+void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx,
+                                unsigned int nBlockHeight,
+                                ConnectedBlockAssetData& connectedBlockData,
+                                bool fTransferOverflowActive,
+                                bool fTransferOverflowJustActivated)
 {
     LOCK(cs);
     std::set<uint256> setAlreadyRemoving;
@@ -870,6 +1026,16 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
     }
 
     /** RVN START */
+    // Re-run the asset rules against the new tip. Inputs may still come
+    // from the mempool, so the view reads through it.
+    CCoinsViewMemPool viewMemPool(pcoinsTip, *this);
+    const auto failsAssetRules = [&](const CTransaction& tx) {
+        CCoinsViewCache view(&viewMemPool);
+        CValidationState state;
+        std::vector<std::pair<std::string, uint256>> vReissueAssets;
+        return !Consensus::CheckTxAssets(tx, state, view, passets, false, vReissueAssets, fTransferOverflowActive, false, nullptr, 0, nullptr, nullptr, AreAssetAuthDeployed());
+    };
+
     // Get the newly added assets, and make sure they are in the entries
     std::vector<CTransaction> trans;
     for (auto it : connectedBlockData.newAssetsToAdd) {
@@ -888,8 +1054,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
             for (auto hash : mapAssetVerifierChanged.at(it.assetName)) {
                 indexed_transaction_set::iterator i = mapTx.find(hash);
                 if (i != mapTx.end()) {
-                    CValidationState state;
-                    if (!setAlreadyRemoving.count(hash) && !CheckTransaction(i->GetTx(), state, passets)) {
+                    if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                         entries.push_back(&*i);
                         trans.emplace_back(i->GetTx());
                         setAlreadyRemoving.insert(hash);
@@ -904,8 +1069,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
             for (auto hash : mapAddressesQualifiersChanged.at(it.address)) {
                 indexed_transaction_set::iterator i = mapTx.find(hash);
                 if (i != mapTx.end()) {
-                    CValidationState state;
-                    if (!setAlreadyRemoving.count(hash) && !CheckTransaction(i->GetTx(), state, passets)) {
+                    if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                         entries.push_back(&*i);
                         trans.emplace_back(i->GetTx());
                         setAlreadyRemoving.insert(hash);
@@ -921,8 +1085,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
                 for (auto hash : mapAssetMarkedGlobalFrozen.at(it.assetName)) {
                     indexed_transaction_set::iterator i = mapTx.find(hash);
                     if (i != mapTx.end()) {
-                        CValidationState state;
-                        if (!setAlreadyRemoving.count(hash) && !CheckTransaction(i->GetTx(), state, passets)) {
+                        if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                             entries.push_back(&*i);
                             trans.emplace_back(i->GetTx());
                             setAlreadyRemoving.insert(hash);
@@ -968,9 +1131,7 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
                 for (auto hash : mapAddressesMarkedFrozen.at(pair)) {
                     indexed_transaction_set::iterator i = mapTx.find(hash);
                     if (i != mapTx.end()) {
-                        CValidationState state;
-                        std::vector<std::pair<std::string, uint256>> vReissueAssets;
-                        if (!setAlreadyRemoving.count(hash) && !Consensus::CheckTxAssets(i->GetTx(), state, pcoinsTip, passets, false, vReissueAssets)) {
+                        if (!setAlreadyRemoving.count(hash) && failsAssetRules(i->GetTx())) {
                             entries.push_back(&*i);
                             trans.emplace_back(i->GetTx());
                             setAlreadyRemoving.insert(hash);
@@ -1002,12 +1163,43 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
     {
         txiter it = mapTx.find(tx.GetHash());
         if (it != mapTx.end()) {
+            // These are not in the block, so their children are now invalid too
             setEntries stage;
-            stage.insert(it);
-            RemoveStaged(stage, true, MemPoolRemovalReason::BLOCK);
+            CalculateDescendants(it, stage);
+            RemoveStaged(stage, false, MemPoolRemovalReason::BLOCK);
         }
         removeConflicts(tx);
         ClearPrioritisation(tx.GetHash());
+    }
+
+    // DEPLOYMENT_TRANSFER_OVERFLOW tightens validity for transactions that
+    // were admissible in LOCKED_IN. Revalidate the remaining pool exactly on
+    // the false-to-true transition, after connected/conflicting transactions
+    // have been removed and the new UTXO/asset state has been flushed. The
+    // mempool-backed view preserves parent outputs while invalid roots and all
+    // of their descendants are collected before mutation.
+    if (fTransferOverflowJustActivated) {
+        AssertLockHeld(cs_main);
+        assert(fTransferOverflowActive);
+        CCoinsViewMemPool viewMemPool(pcoinsTip, *this);
+        CCoinsViewCache view(&viewMemPool);
+        setEntries invalidRoots;
+        for (txiter it = mapTx.begin(); it != mapTx.end(); ++it) {
+            CValidationState state;
+            std::vector<std::pair<std::string, uint256>> vReissueAssets;
+            if (!Consensus::CheckTxAssets(it->GetTx(), state, view, passets,
+                                          false, vReissueAssets, true)) {
+                invalidRoots.insert(it);
+                LogPrint(BCLog::MEMPOOL,
+                         "Removing tx %s at transfer-overflow activation: %s\n",
+                         it->GetTx().GetHash().ToString(), state.GetRejectReason());
+            }
+        }
+
+        setEntries invalidWithDescendants;
+        for (txiter it : invalidRoots)
+            CalculateDescendants(it, invalidWithDescendants);
+        RemoveStaged(invalidWithDescendants, false, MemPoolRemovalReason::REORG);
     }
     /** RVN END */
 
@@ -1017,6 +1209,26 @@ void CTxMemPool::removeForBlock(const std::vector<CTransactionRef>& vtx, unsigne
 
 void CTxMemPool::_clear()
 {
+    // Clear per-transaction state before invalidating mapTx iterators. This
+    // also releases pending reissue reservations for transactions in this
+    // pool, including when clearmempool is called on a live node.
+    for (const auto& entry : mapTx) {
+        const uint256 hash = entry.GetTx().GetHash();
+        if (minerPolicyEstimator)
+            minerPolicyEstimator->removeTx(hash, false);
+        const auto reissue = mapReissuedTx.find(hash);
+        if (reissue != mapReissuedTx.end()) {
+            const auto asset = mapReissuedAssets.find(reissue->second);
+            if (asset != mapReissuedAssets.end() && asset->second == hash)
+                mapReissuedAssets.erase(asset);
+            mapReissuedTx.erase(reissue);
+        }
+    }
+    vTxHashes.clear();
+    mapAddress.clear();
+    mapAddressInserted.clear();
+    mapSpent.clear();
+    mapSpentInserted.clear();
     mapLinks.clear();
     mapTx.clear();
     mapNextTx.clear();
@@ -1056,14 +1268,14 @@ void CTxMemPool::clear()
     _clear();
 }
 
-static void CheckInputsAndUpdateCoins(const CTransaction& tx, CCoinsViewCache& mempoolDuplicate, const int64_t spendheight) {
+static void CheckInputsAndUpdateCoins(const CTransaction& tx, CCoinsViewCache& mempoolDuplicate, const int64_t spendheight, bool fTransferOverflowActive) {
     CValidationState state;
     CAmount txfee = 0;
     bool fCheckResult = tx.IsCoinBase() || Consensus::CheckTxInputs(tx, state, mempoolDuplicate, spendheight, txfee);
     /** RVN START */
     if (AreAssetsDeployed()) {
         std::vector<std::pair<std::string, uint256>> vReissueAssets;
-        bool fCheckAssets = Consensus::CheckTxAssets(tx, state, mempoolDuplicate, passets, false, vReissueAssets);
+        bool fCheckAssets = Consensus::CheckTxAssets(tx, state, mempoolDuplicate, passets, false, vReissueAssets, fTransferOverflowActive, false, nullptr, 0, nullptr, nullptr, AreAssetAuthDeployed());
         assert(fCheckResult && fCheckAssets);
     } else
         assert(fCheckResult);
@@ -1087,6 +1299,9 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
     CCoinsViewCache mempoolDuplicate(const_cast<CCoinsViewCache*>(pcoins));
     const int64_t spendheight = GetSpendHeight(mempoolDuplicate);
 
+    // Resolve the active-tip policy context before taking mempool.cs to preserve
+    // the global cs_main -> mempool.cs lock order.
+    const bool transferOverflowActive = IsTransferOverflowCheckDeployed();
     LOCK(cs);
     std::list<const CTxMemPoolEntry*> waitingOnDependants;
     for (indexed_transaction_set::const_iterator it = mapTx.begin(); it != mapTx.end(); it++) {
@@ -1164,7 +1379,7 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
         if (fDependsWait)
             waitingOnDependants.push_back(&(*it));
         else {
-            CheckInputsAndUpdateCoins(tx, mempoolDuplicate, spendheight);
+            CheckInputsAndUpdateCoins(tx, mempoolDuplicate, spendheight, transferOverflowActive);
         }
     }
     unsigned int stepsSinceLastRemove = 0;
@@ -1177,7 +1392,7 @@ void CTxMemPool::check(const CCoinsViewCache *pcoins) const
             stepsSinceLastRemove++;
             assert(stepsSinceLastRemove < waitingOnDependants.size());
         } else {
-            CheckInputsAndUpdateCoins(entry->GetTx(), mempoolDuplicate, spendheight);
+            CheckInputsAndUpdateCoins(entry->GetTx(), mempoolDuplicate, spendheight, transferOverflowActive);
             stepsSinceLastRemove = 0;
         }
     }

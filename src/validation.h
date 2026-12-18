@@ -13,6 +13,7 @@
 
 #include "amount.h"
 #include "coins.h"
+#include "consensus/rip25.h"
 #include "fs.h"
 #include "protocol.h" // For CMessageHeader::MessageStartChars
 #include "policy/feerate.h"
@@ -52,14 +53,19 @@ class CBlockPolicyEstimator;
 class CTxMemPool;
 class CValidationState;
 class CTxUndo;
+class CBlock;
 struct ChainTxData;
 
 class CAssetsDB;
+class CMineableAssetsDB;
 class CAssets;
 class CSnapshotRequestDB;
 
 struct PrecomputedTransactionData;
 struct LockPoints;
+
+bool CollectConfirmedAssetMessages(const CBlock& block, const CBlockIndex* pindex,
+                                   std::set<CMessage>& messages);
 
 /** Default for -whitelistrelay. */
 static const bool DEFAULT_WHITELISTRELAY = true;
@@ -333,7 +339,7 @@ void UnlinkPrunedFiles(const std::set<int>& setFilesToPrune);
 /** Create a new block index entry for a given block hash */
 CBlockIndex * InsertBlockIndex(uint256 hash);
 /** Flush all state, indexes and buffers to disk. */
-void FlushStateToDisk();
+bool FlushStateToDisk();
 /** Prune block files and flush state to disk. */
 void PruneAndFlush();
 /** Prune block files up to a given height */
@@ -361,7 +367,7 @@ int VersionBitsTipStateSinceHeight(const Consensus::Params& params, Consensus::D
 /** Apply the effects of this transaction on the UTXO set represented by view */
 void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, int nHeight);
 
-void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo& txundo, int nHeight, uint256 blockHash, CAssetsCache* assetCache = nullptr, std::pair<std::string, CBlockAssetUndo>* undoAssetData = nullptr);
+void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo& txundo, int nHeight, uint256 blockHash, CAssetsCache* assetCache = nullptr, std::pair<std::string, CBlockAssetUndo>* undoAssetData = nullptr, const TxAssetDeploymentContext* pAssetContext = nullptr);
 
 /** Transaction validation functions */
 
@@ -406,11 +412,12 @@ private:
     bool cacheStore;
     ScriptError error;
     PrecomputedTransactionData *txdata;
+    Consensus::PQSignatureContext pqSignatureContext;
 
 public:
-    CScriptCheck(): ptxTo(nullptr), nIn(0), nFlags(0), cacheStore(false), error(SCRIPT_ERR_UNKNOWN_ERROR) {}
-    CScriptCheck(const CTxOut& outIn, const CTransaction& txToIn, unsigned int nInIn, unsigned int nFlagsIn, bool cacheIn, PrecomputedTransactionData* txdataIn) :
-        m_tx_out(outIn), ptxTo(&txToIn), nIn(nInIn), nFlags(nFlagsIn), cacheStore(cacheIn), error(SCRIPT_ERR_UNKNOWN_ERROR), txdata(txdataIn) { }
+    CScriptCheck(): ptxTo(nullptr), nIn(0), nFlags(0), cacheStore(false), error(SCRIPT_ERR_UNKNOWN_ERROR), txdata(nullptr), pqSignatureContext(Consensus::NullPQSignatureContext()) {}
+    CScriptCheck(const CTxOut& outIn, const CTransaction& txToIn, unsigned int nInIn, unsigned int nFlagsIn, bool cacheIn, PrecomputedTransactionData* txdataIn, const Consensus::PQSignatureContext& pqSignatureContextIn = Consensus::NullPQSignatureContext()) :
+        m_tx_out(outIn), ptxTo(&txToIn), nIn(nInIn), nFlags(nFlagsIn), cacheStore(cacheIn), error(SCRIPT_ERR_UNKNOWN_ERROR), txdata(txdataIn), pqSignatureContext(pqSignatureContextIn) { }
 
     bool operator()();
 
@@ -422,6 +429,7 @@ public:
         std::swap(cacheStore, check.cacheStore);
         std::swap(error, check.error);
         std::swap(txdata, check.txdata);
+        std::swap(pqSignatureContext, check.pqSignatureContext);
     }
 
     ScriptError GetScriptError() const { return error; }
@@ -459,6 +467,9 @@ bool TestBlockValidity(CValidationState& state, const CChainParams& chainparams,
 /** Check whether witness commitments are required for block. */
 bool IsWitnessEnabled(const CBlockIndex* pindexPrev, const Consensus::Params& params);
 
+/** Exact transaction weight for the supplied UTXO context and RIP-25 state. */
+int64_t GetContextualTransactionWeight(const CTransaction& tx, const CCoinsViewCache& view, bool pqWitnessDiscountActive);
+
 /** When there are blocks in the active chain with missing data, rewind the chainstate and remove them from the block index */
 bool RewindBlockIndex(const CChainParams& params);
 
@@ -478,6 +489,19 @@ public:
 
 /** Replay blocks that aren't fully applied to the database. */
 bool ReplayBlocks(const CChainParams& params, CCoinsView* view);
+
+/**
+ * Roll an uncertified chainstate back to the last tip where coins and the
+ * asset database were both durable. Returns false when the asset dump itself
+ * was torn or the certified tip cannot be reached, and the caller rebuilds.
+ */
+bool RecoverUncertifiedChainstate(const CChainParams& params, CCoinsViewDB* coinsdb);
+
+/** Bring the PQ anchor-bind index up to the active tip. A matching tip is a no-op. */
+bool CatchUpAnchorBind(const CChainParams& params);
+
+/** Bring the authorization-chain index up to the active tip. A matching tip is a no-op. */
+bool CatchUpAuthChain(const CChainParams& params);
 
 /** Find the last common block between the parameter chain and a locator. */
 CBlockIndex* FindForkInGlobalIndex(const CChain& chain, const CBlockLocator& locator);
@@ -532,8 +556,15 @@ extern CMessageChannelDB *pmessagechanneldb;
 /** Global variable that points to my wallets restricted database (protected by cs_main) */
 extern CMyRestrictedDB *pmyrestricteddb;
 
+#ifdef ENABLE_WALLET
+bool BackfillMyRestrictedIndex(const CChainParams& chainparams);
+#endif
+
 /** Global variable that points to the active restricted asset database (protected by cs_main) */
 extern CRestrictedDB *prestricteddb;
+extern CMineableAssetsDB *pmineabledb;
+
+bool IsMineableAssetsDeployed();
 
 /** Global variable that points to the asset verifier LRU Cache (protected by cs_main) */
 extern CLRUCache<std::string, CNullAssetTxVerifierString> *passetsVerifierCache;
@@ -591,6 +622,9 @@ bool LoadMempool();
 /** RVN START */
 bool AreAssetsDeployed();
 
+// Only used by test framework; callers must restore the prior value.
+void SetAssetsDeployed(bool value);
+
 bool AreMessagesDeployed();
 
 bool AreRestrictedAssetsDeployed();
@@ -599,23 +633,49 @@ bool AreEnforcedValuesDeployed();
 
 bool AreCoinbaseCheckAssetsDeployed();
 
+/** Transfer-overflow enforcement for the block after pindexPrev. */
+bool IsTransferOverflowCheckActive(const CBlockIndex* pindexPrev, const Consensus::Params& params);
+
+/** Effective PQ asset activation height for the block after pindexPrev, or -1.
+ *  The caller must hold cs_main so the versionbits state and chain context
+ *  cannot change during a wallet ownership calculation.
+ */
+int GetPQAssetActivationHeightForPrev(const CBlockIndex* pindexPrev, const Consensus::Params& params);
+
+/** Transfer-overflow state for active-tip policy callers. */
 bool IsTransferOverflowCheckDeployed();
 
 // Only used by test framework
 void SetEnforcedValues(bool value);
 void SetEnforcedCoinbase(bool value);
-void SetTransferOverflow(bool value);
+void SetTransferScriptsSizeActive(bool value);
+void SetMineableAssetsActive(bool value);
+void SetAssetsActive(bool value);
+void SetRip5AssetsActive(bool value);
 
 bool IsRip5Active();
 
 
 bool AreTransferScriptsSizeDeployed();
 
+//! Check if the pay-to-asset-hash (P2AH) deployment is active
+bool AreAssetAuthDeployed();
+/** F-01/F-02: block-contextual P2AH deployment state (parent of the block being validated) */
+bool AreAssetAuthDeployedAt(const CBlockIndex* pindexPrev);
+/** True when this coin was created while P2AH was not active, so its spend
+ *  rule stays the pre-activation hashlock. Unknown heights are not grandfathered. */
+bool AssetAuthCoinPredatesActivation(const Coin& coin);
+/** R-01/F-05: block-contextual assets deployment state (parent of the block being validated) */
+bool AreAssetsDeployedAt(const CBlockIndex* pindexPrev);
+
 bool IsDGWActive(unsigned int nBlockNumber);
 bool IsMessagingActive(unsigned int nBlockNumber);
 bool IsRestrictedActive(unsigned int nBlockNumber);
 
 CAssetsCache* GetCurrentAssetCache();
+
+/** RIP-25: active-chain deployment state used by wallet/RPC policy. */
+bool IsPQHybridDeployed();
 /** RVN END */
 
 #endif // RAVEN_VALIDATION_H

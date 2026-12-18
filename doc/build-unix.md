@@ -16,14 +16,27 @@ the usage of the absolute path.
 To Build
 ---------------------
 
+Build from a clean checkout of the candidate tag. The Linux x86-64 headless
+build keeps wallet support and uses the tagged depends recipes, including
+the pinned liboqs, Boost and Berkeley DB packages.
+
 ```bash
+repo_root="$PWD"
+host=x86_64-pc-linux-gnu
+make -C depends HOST="$host" NO_QT=1 -j"$(nproc)"
 ./autogen.sh
-./configure
-make
-make install # optional
+CONFIG_SITE="$repo_root/depends/$host/share/config.site" \
+  ./configure --host="$host" --without-gui --disable-bench
+make -j"$(nproc)"
+make check
+sha256sum src/ravend src/raven-cli
 ```
 
-This will build raven-qt as well if the dependencies are met.
+For release validation, record the tag commit, compiler and build image,
+configure command and hashes of the packaged artifacts. Compare artifacts
+from independent builds before claiming reproducibility. The packaging
+workflow uses the target-specific hosts and options in
+[`build-raven.yml`](../.github/workflows/build-raven.yml).
 
 On most Linux distros the "fPIC" flag needs to be set.  If this flag is not specified it is possible that the build will fail with an error similar to:
 ```bash
@@ -44,6 +57,7 @@ These dependencies are required:
 
  Library     | Purpose          | Description
  ------------|------------------|----------------------
+ liboqs      | PQ signatures    | ML-DSA-44, pinned by the depends recipe
  libssl      | Crypto           | Random Number Generation, Elliptic Curve Cryptography
  libboost    | Utility          | Library for threading, data structures, etc
  libevent    | Networking       | OS independent asynchronous networking
@@ -215,6 +229,11 @@ or building and depending on a local version of Berkeley DB 4.8. The readily ava
 `--with-incompatible-bdb` according to the [PKGBUILD](https://projects.archlinux.org/svntogit/community.git/tree/raven/trunk/PKGBUILD).
 As mentioned above, when maintaining portability of the wallet between the standard Raven Core distributions and independently built
 node software is desired, Berkeley DB 4.8 must be used.
+
+Wallet encryption also needs the patched Berkeley DB 4.8 built by `depends` (`make -C depends bdb`) or by
+`contrib/install_db4.sh`, which both apply `depends/patches/bdb/clear_new_pages.patch`. The patch clears new
+database pages in full so that deleted plaintext keys cannot survive in the file. A build against a system Berkeley DB, with
+`--with-incompatible-bdb` or an unpatched 4.8, runs normally but refuses `encryptwallet`.
 
 
 ARM Cross-compilation

@@ -4,6 +4,12 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#include "assets/anchorbind.h"
+#include "assets/authchain.h"
+#include "assets/mineable.h"
+#include "assets/mineabledb.h"
+#include "consensus/authchain.h"
+#include "consensus/pqanchorbind.h"
 #include "validation.h"
 
 #include "arith_uint256.h"
@@ -36,6 +42,8 @@
 #include "txmempool.h"
 #include "ui_interface.h"
 #include "undo.h"
+
+#include <memory>
 #include "util.h"
 #include "utilmoneystr.h"
 #include "utilstrencodings.h"
@@ -45,6 +53,10 @@
 #include "net.h"
 
 #include <atomic>
+#include <cstdlib>
+#include <deque>
+#include <map>
+#include <set>
 #include <sstream>
 
 #include <boost/algorithm/string/replace.hpp>
@@ -122,6 +134,8 @@ CBlockPolicyEstimator feeEstimator;
 CTxMemPool mempool(&feeEstimator);
 
 static void CheckBlockIndex(const Consensus::Params& consensusParams);
+static bool IsPQHybridActiveLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params);
+static bool IsTransferOverflowCheckActiveLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params);
 
 /** Constant stuff for coinbase transactions we create: */
 CScript COINBASE_FLAGS;
@@ -253,6 +267,9 @@ CLRUCache<std::string, int8_t> *passetsQualifierCache = nullptr;
 CLRUCache<std::string, int8_t> *passetsRestrictionCache = nullptr;
 CLRUCache<std::string, int8_t> *passetsGlobalRestrictionCache = nullptr;
 CRestrictedDB *prestricteddb = nullptr;
+CMineableAssetsDB *pmineabledb = nullptr;
+
+static bool fMineableAssetsIsActive = false;
 
 enum FlushStateMode {
     FLUSH_STATE_NONE,
@@ -265,7 +282,7 @@ enum FlushStateMode {
 static bool FlushStateToDisk(const CChainParams& chainParams, CValidationState &state, FlushStateMode mode, int nManualPruneHeight=0);
 static void FindFilesToPruneManual(std::set<int>& setFilesToPrune, int nManualPruneHeight);
 static void FindFilesToPrune(std::set<int>& setFilesToPrune, uint64_t nPruneAfterHeight);
-bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheSigStore, bool cacheFullScriptStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks = nullptr);
+bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheSigStore, bool cacheFullScriptStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks = nullptr, const Consensus::PQSignatureContext& pqSignatureContext = Consensus::NullPQSignatureContext(), bool fAssetAuthSighashActive = false);
 static FILE* OpenUndoFile(const CDiskBlockPos &pos, bool fReadOnly = false);
 
 bool CheckFinalTx(const CTransaction &tx, int flags)
@@ -392,6 +409,7 @@ bool CheckSequenceLocks(const CTransaction &tx, int flags, LockPoints* lp, bool 
 
 // Returns the script flags which should be checked for a given block
 static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consensus::Params& chainparams);
+static int GetPQAssetActivationHeightLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params);
 
 static void LimitMempoolSize(CTxMemPool& pool, size_t limit, unsigned long age) {
     int expired = pool.Expire(GetTime() - age);
@@ -439,6 +457,8 @@ static bool IsCurrentForFeeEstimation()
  * and instead just erase from the mempool as needed.
  */
 
+static TxAssetDeploymentContext GetTxAssetDeploymentContextLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params);
+
 void UpdateMempoolForReorg(DisconnectedBlockTransactions &disconnectpool, bool fAddToMempool)
 {
     AssertLockHeld(cs_main);
@@ -472,8 +492,13 @@ void UpdateMempoolForReorg(DisconnectedBlockTransactions &disconnectpool, bool f
     // the disconnectpool that were added back and cleans up the mempool state.
     mempool.UpdateTransactionsFromBlock(vHashUpdate);
 
-    // We also need to remove any now-immature transactions
-    mempool.removeForReorg(pcoinsTip, chainActive.Tip()->nHeight + 1, STANDARD_LOCKTIME_VERIFY_FLAGS);
+    // Revalidate policy against the new tip after any chain change.
+    const bool pqEnabled = IsPQHybridActiveLocked(chainActive.Tip(), GetParams().GetConsensus());
+    const TxAssetDeploymentContext assetContext = GetTxAssetDeploymentContextLocked(chainActive.Tip(), GetParams().GetConsensus());
+    mempool.removeForReorg(pcoinsTip, chainActive.Tip()->nHeight + 1,
+                           STANDARD_LOCKTIME_VERIFY_FLAGS, pqEnabled,
+                           assetContext,
+                           GetPQAssetActivationHeightLocked(chainActive.Tip(), GetParams().GetConsensus()));
     // Re-limit mempool size, in case we added any transactions
     LimitMempoolSize(mempool, gArgs.GetArg("-maxmempool", DEFAULT_MAX_MEMPOOL_SIZE) * 1000000, gArgs.GetArg("-mempoolexpiry", DEFAULT_MEMPOOL_EXPIRY) * 60 * 60);
 }
@@ -481,7 +506,8 @@ void UpdateMempoolForReorg(DisconnectedBlockTransactions &disconnectpool, bool f
 // Used to avoid mempool polluting consensus critical paths if CCoinsViewMempool
 // were somehow broken and returning the wrong scriptPubKeys
 static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &view, CTxMemPool& pool,
-                 unsigned int flags, bool cacheSigStore, PrecomputedTransactionData& txdata) {
+                 unsigned int flags, bool cacheSigStore, PrecomputedTransactionData& txdata,
+                 const Consensus::PQSignatureContext& pqSignatureContext) {
     AssertLockHeld(cs_main);
 
     // pool.cs should be locked already, but go ahead and re-take the lock here
@@ -511,7 +537,8 @@ static bool CheckInputsFromMempoolAndCache(const CTransaction& tx, CValidationSt
         }
     }
 
-    return CheckInputs(tx, state, view, true, flags, cacheSigStore, true, txdata);
+    return CheckInputs(tx, state, view, true, flags, cacheSigStore, true, txdata,
+                       nullptr, pqSignatureContext, AreAssetAuthDeployed());
 }
 
 static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool& pool, CValidationState& state, const CTransactionRef& ptx,
@@ -538,9 +565,26 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
 
     // Reject transactions with witness before segregated witness activates (override with -prematurewitness)
     bool witnessEnabled = IsWitnessEnabled(chainActive.Tip(), chainparams.GetConsensus());
+    const bool pqEnabled = IsPQHybridActiveLocked(chainActive.Tip(), chainparams.GetConsensus());
+    const bool transferOverflowActive = IsTransferOverflowCheckActiveLocked(chainActive.Tip(), chainparams.GetConsensus());
+    const int pqAssetActivationHeight = GetPQAssetActivationHeightLocked(chainActive.Tip(), chainparams.GetConsensus());
     if (!gArgs.GetBoolArg("-prematurewitness", false) && tx.HasWitness() && !witnessEnabled) {
         return state.DoS(0, false, REJECT_NONSTANDARD, "no-witness-yet", true);
     }
+
+    // RIP-25: before BIP9 activation witness-v2 is deliberately an unknown
+    // witness program to legacy consensus. Upgraded policy must not relay or
+    // mine newly-created v2 outputs until ML-DSA enforcement is ACTIVE.
+    if (!pqEnabled && HasPQWitnessV2Output(tx))
+        return state.DoS(0, false, REJECT_NONSTANDARD, "premature-pq-witness", true);
+
+    if (pqAssetActivationHeight < 0 && HasPQOnlyAssetOutput(tx))
+        return state.DoS(0, false, REJECT_NONSTANDARD, "premature-pq-asset", true);
+
+    // RIP-25: P2AH (native witness v4 and P2AH-held assets) requires both the
+    // P2AH deployment and the PQ asset rules.
+    if ((pqAssetActivationHeight < 0 || !AreAssetAuthDeployed()) && HasAssetAuthOutput(tx))
+        return state.DoS(0, false, REJECT_NONSTANDARD, "premature-assetauth", true);
 
     // Rather not work on nonstandard transactions (unless -testnet/-regtest)
     std::string reason;
@@ -655,6 +699,68 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         if (!Consensus::CheckTxInputs(tx, state, view, GetSpendHeight(view), nFees)) {
             return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
         }
+        if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight, nullptr, AreAssetAuthDeployed()))
+            return false;
+        if (pauthchaincache && panchorbindcache && AreAssetAuthDeployed() && pqAssetActivationHeight >= 0) {
+            // Check against the bind state the next block would have with this
+            // transaction's unconfirmed ancestors in it, as the miner does.
+            // Otherwise a lone spend of an anchor an unconfirmed parent created
+            // or wrote back looks fine here and can never be mined.
+            const int nSpendHeight = GetSpendHeight(view);
+            CAnchorBindCache anchorLayer(panchorbindcache);
+            CAuthChainCache authLayer(pauthchaincache);
+            {
+                LOCK(pool.cs);
+                CCoinsViewMemPool viewAncestors(pcoinsTip, pool);
+                CCoinsViewCache ancestorCoins(&viewAncestors);
+                std::vector<CTransactionRef> ancestors;
+                std::set<uint256> seen;
+                std::vector<uint256> pending;
+                for (const CTxIn& input : tx.vin)
+                    pending.push_back(input.prevout.hash);
+                while (!pending.empty()) {
+                    const uint256 hash = pending.back();
+                    pending.pop_back();
+                    if (!seen.insert(hash).second)
+                        continue;
+                    CTransactionRef parent = pool.get(hash);
+                    if (!parent)
+                        continue;
+                    ancestors.push_back(parent);
+                    for (const CTxIn& input : parent->vin)
+                        pending.push_back(input.prevout.hash);
+                }
+                // Parents before children: an ancestor always has fewer ancestors itself.
+                std::sort(ancestors.begin(), ancestors.end(), [&](const CTransactionRef& a, const CTransactionRef& b) {
+                    return pool.mapTx.find(a->GetHash())->GetCountWithAncestors() <
+                           pool.mapTx.find(b->GetHash())->GetCountWithAncestors();
+                });
+                for (const CTransactionRef& ancestor : ancestors) {
+                    std::vector<Coin> coins;
+                    AnchorBindInputCoins(*ancestor, ancestorCoins, coins);
+                    for (Coin& coin : coins) {
+                        if (!coin.IsSpent() && coin.nHeight == MEMPOOL_HEIGHT)
+                            coin.nHeight = nSpendHeight;
+                    }
+                    std::string strError;
+                    std::set<std::string> touched;
+                    std::set<uint256> fresh;
+                    if (!ApplyPQAnchorBind(*ancestor, coins, anchorLayer, pqAssetActivationHeight, nSpendHeight, strError) ||
+                        !ApplyAuthChain(*ancestor, coins, authLayer, pqAssetActivationHeight, nSpendHeight, touched, fresh, strError))
+                        return state.DoS(0, false, REJECT_INVALID, "bad-pq-pin-ancestor");
+                }
+            }
+            std::vector<Coin> anchorCoins;
+            AnchorBindInputCoins(tx, view, anchorCoins);
+            for (Coin& coin : anchorCoins) {
+                if (!coin.IsSpent() && coin.nHeight == MEMPOOL_HEIGHT)
+                    coin.nHeight = nSpendHeight;
+            }
+            if (!CheckPQAnchorBind(tx, anchorCoins, anchorLayer, pqAssetActivationHeight, nSpendHeight, true, state))
+                return false;
+            if (!CheckAuthChain(tx, anchorCoins, authLayer, anchorLayer, pqAssetActivationHeight, nSpendHeight, true, state))
+                return false;
+        }
 
         /** RVN START */
         if (!AreAssetsDeployed()) {
@@ -665,9 +771,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         }
 
         if (AreAssetsDeployed()) {
-            if (!Consensus::CheckTxAssets(tx, state, view, GetCurrentAssetCache(), true, vReissueAssets))
+            if (!Consensus::CheckTxAssets(tx, state, view, GetCurrentAssetCache(), true, vReissueAssets, transferOverflowActive, false, nullptr, 0, nullptr, nullptr, AreAssetAuthDeployed()))
                 return error("%s: Consensus::CheckTxAssets: %s, %s", __func__, tx.GetHash().ToString(),
                              FormatStateMessage(state));
+            std::string strMineableError;
+            if (IsMineableAssetsDeployed() &&
+                !CheckMineableOwnerRules(tx, view, AreAssetAuthDeployed(), pqAssetActivationHeight, strMineableError))
+                return state.DoS(0, false, REJECT_INVALID, strMineableError);
         }
         /** RVN END */
 
@@ -679,7 +789,9 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         if (tx.HasWitness() && fRequireStandard && !IsWitnessStandard(tx, view))
             return state.DoS(0, false, REJECT_NONSTANDARD, "bad-witness-nonstandard", true);
 
-        int64_t nSigOpsCost = GetTransactionSigOpCost(tx, view, STANDARD_SCRIPT_VERIFY_FLAGS);
+        const unsigned int sigOpFlags = STANDARD_SCRIPT_VERIFY_FLAGS |
+            (pqEnabled ? SCRIPT_VERIFY_PQ_HYBRID : SCRIPT_VERIFY_NONE);
+        int64_t nSigOpsCost = GetTransactionSigOpCost(tx, view, sigOpFlags);
 
         // nModifiedFees includes any fee deltas from PrioritiseTransaction
         CAmount nModifiedFees = nFees;
@@ -882,6 +994,10 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         }
 
         unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS;
+        if (pqEnabled)
+            scriptVerifyFlags |= SCRIPT_VERIFY_PQ_HYBRID;
+        if (pqAssetActivationHeight >= 0 && AreAssetAuthDeployed())
+            scriptVerifyFlags |= SCRIPT_VERIFY_ASSETAUTH_V4;
         if (!chainparams.RequireStandard()) {
             scriptVerifyFlags = gArgs.GetArg("-promiscuousmempoolflags", scriptVerifyFlags);
         }
@@ -889,13 +1005,42 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // Check against previous transactions
         // This is done last to help prevent CPU exhaustion denial-of-service attacks.
         PrecomputedTransactionData txdata(tx);
-        if (!CheckInputs(tx, state, view, true, scriptVerifyFlags, true, false, txdata)) {
+        if (!CheckInputs(tx, state, view, true, scriptVerifyFlags, true, false,
+                         txdata, nullptr, chainparams.GetConsensus().pqSignatureContext, AreAssetAuthDeployed())) {
+            // RIP-25: CheckInputs classes a failure as non-mandatory when it
+            // passes without STANDARD_NOT_MANDATORY_VERIFY_FLAGS, which drops
+            // SCRIPT_VERIFY_WITNESS and with it every witness-v2/v3/v4 check.
+            // Once RIP-25 is active at the tip, re-check a witness-bearing
+            // transaction against the tip's consensus flags; failing those
+            // means no future block on this chain can include it, so the
+            // sender is punished. Policy-only failures still pass here.
+            int nDoSStandard = 0;
+            const CBlockIndex* pindexTip = chainActive.Tip();
+            const unsigned int consensusFlags = GetBlockScriptFlags(pindexTip, chainparams.GetConsensus());
+            if (tx.HasWitness() && (consensusFlags & SCRIPT_VERIFY_PQ_HYBRID) &&
+                state.IsInvalid(nDoSStandard) && nDoSStandard == 0 &&
+                state.GetRejectCode() == REJECT_NONSTANDARD) {
+                CValidationState stateConsensus;
+                if (!CheckInputs(tx, stateConsensus, view, true, consensusFlags, true, false, txdata, nullptr,
+                                 chainparams.GetConsensus().pqSignatureContext,
+                                 // Same sighash mode as admission and the next block. The tip's
+                                 // flags are a subset of the next block's, so failing here means
+                                 // the next block would fail too, even across bit-14 activation.
+                                 AreAssetAuthDeployed()) &&
+                    stateConsensus.IsInvalid()) {
+                    // Report the consensus failure, not the first policy one.
+                    const std::string reason = stateConsensus.GetRejectReason();
+                    const size_t paren = reason.find('(');
+                    return state.DoS(100, false, REJECT_INVALID, "mandatory-script-verify-flag-failed " +
+                                     (paren == std::string::npos ? std::string("(script failure)") : reason.substr(paren)));
+                }
+            }
             // SCRIPT_VERIFY_CLEANSTACK requires SCRIPT_VERIFY_WITNESS, so we
             // need to turn both off, and compare against just turning off CLEANSTACK
             // to see if the failure is specifically due to witness validation.
             CValidationState stateDummy; // Want reported failures to be from first CheckInputs
-            if (!tx.HasWitness() && CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~(SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_CLEANSTACK), true, false, txdata) &&
-                !CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~SCRIPT_VERIFY_CLEANSTACK, true, false, txdata)) {
+            if (!tx.HasWitness() && CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~(SCRIPT_VERIFY_WITNESS | SCRIPT_VERIFY_CLEANSTACK), true, false, txdata, nullptr, chainparams.GetConsensus().pqSignatureContext, AreAssetAuthDeployed()) &&
+                !CheckInputs(tx, stateDummy, view, true, scriptVerifyFlags & ~SCRIPT_VERIFY_CLEANSTACK, true, false, txdata, nullptr, chainparams.GetConsensus().pqSignatureContext, AreAssetAuthDeployed())) {
                 // Only the witness is missing, so the transaction itself may be fine.
                 state.SetCorruptionPossible();
             }
@@ -918,7 +1063,10 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // invalid blocks (using TestBlockValidity), however allowing such
         // transactions into the mempool can be exploited as a DoS attack.
         unsigned int currentBlockScriptVerifyFlags = GetBlockScriptFlags(chainActive.Tip(), GetParams().GetConsensus());
-        if (!CheckInputsFromMempoolAndCache(tx, state, view, pool, currentBlockScriptVerifyFlags, true, txdata))
+        if (!CheckInputsFromMempoolAndCache(tx, state, view, pool,
+                                            currentBlockScriptVerifyFlags, true,
+                                            txdata,
+                                            chainparams.GetConsensus().pqSignatureContext))
         {
             // If we're using promiscuousmempoolflags, we may hit this normally
             // Check if current block has some flags that scriptVerifyFlags
@@ -927,7 +1075,9 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                 return error("%s: BUG! PLEASE REPORT THIS! ConnectInputs failed against latest-block but not STANDARD flags %s, %s",
                     __func__, hash.ToString(), FormatStateMessage(state));
             } else {
-                if (!CheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS, true, false, txdata)) {
+                if (!CheckInputs(tx, state, view, true, MANDATORY_SCRIPT_VERIFY_FLAGS,
+                                 true, false, txdata, nullptr,
+                                 chainparams.GetConsensus().pqSignatureContext, AreAssetAuthDeployed())) {
                     return error("%s: ConnectInputs failed against MANDATORY but not STANDARD flags due to promiscuous mempool %s, %s",
                         __func__, hash.ToString(), FormatStateMessage(state));
                 } else {
@@ -986,6 +1136,13 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
             mapReissuedTx.insert(std::make_pair(out.second, out.first));
         }
 
+        // The transaction is already in the pool here, so a refusal has to take it out,
+        // or it would be reported as refused and still be mined.
+        const auto refuseAdded = [&](const std::string& reason) {
+            pool.removeRecursive(tx, MemPoolRemovalReason::CONFLICT);
+            return state.DoS(0, false, REJECT_INVALID, reason);
+        };
+
         if (AreAssetsDeployed()) {
             for (auto out : tx.vout) {
                 if (out.scriptPubKey.IsAssetScript()) {
@@ -1000,7 +1157,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                     // Keep track of all restricted assets tx that can become invalid if qualifier or verifiers are changed
                     if (AreRestrictedAssetsDeployed()) {
                         if (IsAssetNameAnRestricted(data.assetName)) {
-                            std::string address = EncodeDestination(data.destination);
+                            // The identity a tag is stored under, so that confirming a tag change evicts this transfer
+                            std::string address = EncodeDestination(AssetRestrictionDestination(out.scriptPubKey, data.destination));
                             pool.mapAddressesQualifiersChanged[address].insert(hash);
                             pool.mapHashQualifiersChanged[hash].insert(address);
 
@@ -1013,21 +1171,21 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                     if (GlobalAssetNullDataFromScript(out.scriptPubKey, globalNullData)) {
                         if (globalNullData.flag == 1) {
                             if (pool.mapGlobalFreezingAssetTransactions.count(globalNullData.asset_name)) {
-                                return state.DoS(0, false, REJECT_INVALID, "bad-txns-global-freeze-already-in-mempool");
+                                return refuseAdded("bad-txns-global-freeze-already-in-mempool");
                             } else {
                                 pool.mapGlobalFreezingAssetTransactions[globalNullData.asset_name].insert(tx.GetHash());
                                 pool.mapHashGlobalFreezingAssetTransactions[tx.GetHash()].insert(globalNullData.asset_name);
                             }
                         } else if (globalNullData.flag == 0) {
                             if (pool.mapGlobalUnFreezingAssetTransactions.count(globalNullData.asset_name)) {
-                                return state.DoS(0, false, REJECT_INVALID, "bad-txns-global-unfreeze-already-in-mempool");
+                                return refuseAdded("bad-txns-global-unfreeze-already-in-mempool");
                             } else {
                                 pool.mapGlobalUnFreezingAssetTransactions[globalNullData.asset_name].insert(tx.GetHash());
                                 pool.mapHashGlobalUnFreezingAssetTransactions[tx.GetHash()].insert(globalNullData.asset_name);
                             }
                         }
                     }
-                } else if (out.scriptPubKey.IsNullAssetTxDataScript()) {
+                } else if (out.scriptPubKey.IsNullAssetTxDataScript(AreAssetAuthDeployed())) {
                     // We need to track all tags that are being adding to address, that live in the mempool
                     // This will allow us to keep the mempool clean, and only allow one tag per address at a time into the mempool
                     CNullAssetTxData addressNullData;
@@ -1036,16 +1194,14 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                         if (IsAssetNameAQualifier(addressNullData.asset_name)) {
                             if (addressNullData.flag == (int) QualifierType::ADD_QUALIFIER) {
                                 if (pool.mapAddressAddedTag.count(std::make_pair(address, addressNullData.asset_name))) {
-                                    return state.DoS(0, false, REJECT_INVALID,
-                                                     "bad-txns-adding-tag-already-in-mempool");
+                                    return refuseAdded("bad-txns-adding-tag-already-in-mempool");
                                 }
                                 // Adding a qualifier to an address
                                 pool.mapAddressAddedTag[std::make_pair(address, addressNullData.asset_name)].insert(tx.GetHash());
                                 pool.mapHashToAddressAddedTag[tx.GetHash()].insert(std::make_pair(address, addressNullData.asset_name));
                             } else {
                                     if (pool.mapAddressRemoveTag.count(std::make_pair(address, addressNullData.asset_name))) {
-                                        return state.DoS(0, false, REJECT_INVALID,
-                                                         "bad-txns-remove-tag-already-in-mempool");
+                                        return refuseAdded("bad-txns-remove-tag-already-in-mempool");
                                     }
 
                                 pool.mapAddressRemoveTag[std::make_pair(address, addressNullData.asset_name)].insert(tx.GetHash());
@@ -1060,7 +1216,10 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
         // Keep track of all restricted assets tx that can become invalid if address or assets are marked as frozen
         if (AreRestrictedAssetsDeployed()) {
             for (auto in : tx.vin) {
-                const Coin coin = pcoinsTip->AccessCoin(in.prevout);
+                // The view already holds every input, including ones that
+                // only exist in the mempool. Reading pcoinsTip missed those,
+                // so confirming a freeze never evicted this spend.
+                const Coin coin = view.AccessCoin(in.prevout);
 
                 if (!coin.IsAsset())
                     continue;
@@ -1072,7 +1231,8 @@ static bool AcceptToMemoryPoolWorker(const CChainParams& chainparams, CTxMemPool
                         pool.mapAssetMarkedGlobalFrozen[data.assetName].insert(hash);
                         pool.mapHashMarkedGlobalFrozen[hash].insert(data.assetName);
 
-                        auto pair = std::make_pair(EncodeDestination(data.destination), data.assetName);
+                        // The identity a freeze is stored under, so that confirming one evicts this spend
+                        auto pair = std::make_pair(EncodeDestination(AssetRestrictionDestination(coin.out.scriptPubKey, data.destination)), data.assetName);
                         pool.mapAddressesMarkedFrozen[pair].insert(hash);
                         pool.mapHashToAddressMarkedFrozen[hash].insert(pair);
                     }
@@ -1528,19 +1688,19 @@ void static InvalidBlockFound(CBlockIndex *pindex, const CValidationState &state
     }
 }
 
-void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txundo, int nHeight, uint256 blockHash, CAssetsCache* assetCache, std::pair<std::string, CBlockAssetUndo>* undoAssetData)
+void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, CTxUndo &txundo, int nHeight, uint256 blockHash, CAssetsCache* assetCache, std::pair<std::string, CBlockAssetUndo>* undoAssetData, const TxAssetDeploymentContext* pAssetContext)
 {
     // mark inputs spent
     if (!tx.IsCoinBase()) {
         txundo.vprevout.reserve(tx.vin.size());
         for (const CTxIn &txin : tx.vin) {
             txundo.vprevout.emplace_back();
-            bool is_spent = inputs.SpendCoin(txin.prevout, &txundo.vprevout.back(), assetCache); /** RVN START */ /* Pass assetCache into function */ /** RVN END */
+            bool is_spent = inputs.SpendCoin(txin.prevout, &txundo.vprevout.back(), assetCache, pAssetContext); /** RVN START */ /* Pass assetCache into function */ /** RVN END */
             assert(is_spent);
         }
     }
     // add outputs
-    AddCoins(inputs, tx, nHeight, blockHash, false, assetCache, undoAssetData); /** RVN START */ /* Pass assetCache into function */ /** RVN END */
+    AddCoins(inputs, tx, nHeight, blockHash, false, assetCache, undoAssetData, pAssetContext); /** RVN START */ /* Pass assetCache into function */ /** RVN END */
 }
 
 void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, int nHeight)
@@ -1552,7 +1712,11 @@ void UpdateCoins(const CTransaction& tx, CCoinsViewCache& inputs, int nHeight)
 bool CScriptCheck::operator()() {
     const CScript &scriptSig = ptxTo->vin[nIn].scriptSig;
     const CScriptWitness *witness = &ptxTo->vin[nIn].scriptWitness;
-    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, witness, nFlags, CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue, cacheStore, *txdata), &error);
+    return VerifyScript(scriptSig, m_tx_out.scriptPubKey, witness, nFlags,
+                        CachingTransactionSignatureChecker(ptxTo, nIn, m_tx_out.nValue,
+                                                           cacheStore, *txdata,
+                                                           pqSignatureContext),
+                        &error);
 }
 
 int GetSpendHeight(const CCoinsViewCache& inputs)
@@ -1589,33 +1753,79 @@ void InitScriptExecutionCache() {
  *
  * Non-static (and re-declared) in src/test/txvalidationcache_tests.cpp
  */
-bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheSigStore, bool cacheFullScriptStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks)
+bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsViewCache &inputs, bool fScriptChecks, unsigned int flags, bool cacheSigStore, bool cacheFullScriptStore, PrecomputedTransactionData& txdata, std::vector<CScriptCheck> *pvChecks, const Consensus::PQSignatureContext& pqSignatureContext, bool fAssetAuthSighashActive)
 {
     if (!tx.IsCoinBase())
     {
-        if (pvChecks)
-            pvChecks->reserve(tx.vin.size());
-
         // The first loop above does all the inexpensive checks.
         // Only if ALL inputs pass do we perform expensive ECDSA signature checks.
         // Helps prevent CPU exhaustion attacks.
 
-        // Skip script verification when connecting blocks under the
-        // assumevalid block. Assuming the assumevalid block is valid this
-        // is safe because block merkle hashes are still computed and checked,
-        // Of course, if an assumed valid block is invalid due to false scriptSigs
-        // this optimization would allow an invalid chain to be accepted.
-        if (fScriptChecks) {
+        // Under assumevalid, retain the exact RIP-25 predicate for native
+        // witness-v2 inputs and every P2SH input, since P2SH can hide the PQ
+        // redeem program. Classical non-P2SH scripts retain Core's historical
+        // optimization. A selective result is never cached as a full-script
+        // validation result.
+        const bool fRIP25SelectiveChecks =
+            !fScriptChecks && (flags & SCRIPT_VERIFY_PQ_HYBRID);
+        // Selective assumevalid checks must execute inline. Otherwise callers
+        // with a disabled check queue could silently discard deferred PQ work.
+        std::vector<CScriptCheck>* pDeferredChecks =
+            fRIP25SelectiveChecks ? nullptr : pvChecks;
+        if (pDeferredChecks)
+            pDeferredChecks->reserve(tx.vin.size());
+
+        if (fScriptChecks || fRIP25SelectiveChecks) {
+            if ((flags & SCRIPT_VERIFY_PQ_HYBRID) &&
+                !Consensus::IsValidPQSignatureContext(pqSignatureContext)) {
+                return state.Error("CheckInputs: missing or invalid RIP-25 ML-DSA network context");
+            }
             // First check if script executions have been cached with the same
             // flags. Note that this assumes that the inputs provided are
             // correct (ie that the transaction hash which is in tx's prevouts
             // properly commits to the scriptPubKey in the inputs view of that
             // transaction).
+            /** RVN START - Pay-to-asset-hash (P2AH) */
+            // Owner-token inputs that authorize a post-activation P2AH spend
+            // must sign with SIGHASH_ALL. Other inputs keep the caller's flags.
+            // Include the effective per-input flags in the cache key when
+            // P2AH applies its SIGHASH_ALL rule.
+            bool fPerInputSighash = false;
+            std::vector<uint8_t> vAuthorizer(tx.vin.size(), 0);
+            if (fAssetAuthSighashActive && AssetAuthSpendNeedsOwnerRules(tx, inputs, fAssetAuthSighashActive)) {
+                fPerInputSighash = true;
+                for (unsigned int i = 0; i < tx.vin.size(); i++) {
+                    const Coin& coin = inputs.AccessCoin(tx.vin[i].prevout);
+                    if (IsAssetAuthAuthorizerCoin(coin))
+                        vAuthorizer[i] = 1;
+                }
+            }
+            // RIP-25: a witness-v3 anchor for assets held at its script must also
+            // commit to the whole transaction: those assets have no signature of
+            // their own. v2 signatures are always SIGHASH_ALL.
+            if (flags & SCRIPT_VERIFY_PQ_HYBRID) {
+                std::vector<uint8_t> vAnchors;
+                if (MarkPQAnchorsNeedingSighashAll(tx, inputs, vAnchors)) {
+                    fPerInputSighash = true;
+                    for (size_t i = 0; i < vAnchors.size(); i++)
+                        vAuthorizer[i] |= vAnchors[i];
+                }
+            }
+            /** RVN END */
+
             uint256 hashCacheEntry;
             // We only use the first 19 bytes of nonce to avoid a second SHA
             // round - giving us 19 + 32 + 4 = 55 bytes (+ 8 + 1 = 64)
             static_assert(55 - sizeof(flags) - 32 >= 128/8, "Want at least 128 bits of nonce for script execution cache");
-            CSHA256().Write(scriptExecutionCacheNonce.begin(), 55 - sizeof(flags) - 32).Write(tx.GetWitnessHash().begin(), 32).Write((unsigned char*)&flags, sizeof(flags)).Finalize(hashCacheEntry.begin());
+            CSHA256 cacheHasher;
+            cacheHasher.Write(scriptExecutionCacheNonce.begin(), 55 - sizeof(flags) - 32)
+                       .Write(tx.GetWitnessHash().begin(), 32)
+                       .Write((unsigned char*)&flags, sizeof(flags));
+            if (flags & SCRIPT_VERIFY_PQ_HYBRID)
+                cacheHasher.Write(pqSignatureContext.data(), pqSignatureContext.size());
+            if (fPerInputSighash)
+                cacheHasher.Write(vAuthorizer.data(), vAuthorizer.size());
+            cacheHasher.Finalize(hashCacheEntry.begin());
             AssertLockHeld(cs_main); //TODO: Remove this requirement by making CuckooCache not require external locks
             if (scriptExecutionCache.contains(hashCacheEntry, !cacheFullScriptStore)) {
                 return true;
@@ -1626,19 +1836,35 @@ bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsVi
                 const Coin& coin = inputs.AccessCoin(prevout);
                 assert(!coin.IsSpent());
 
+                if (fRIP25SelectiveChecks) {
+                    int witnessVersion = -1;
+                    std::vector<unsigned char> witnessProgram;
+                    const bool fNativeWitnessV2 =
+                        coin.out.scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+                        witnessVersion >= 2 && witnessVersion <= 4;
+                    if (!fNativeWitnessV2 && !coin.out.scriptPubKey.IsPayToScriptHash()) {
+                        continue;
+                    }
+                }
+
                 // We very carefully only pass in things to CScriptCheck which
                 // are clearly committed to by tx' witness hash. This provides
                 // a sanity check that our caching is not introducing consensus
                 // failures through additional data in, eg, the coins being
                 // spent being checked as a part of CScriptCheck.
 
+                unsigned int inputFlags = flags;
+                if (fPerInputSighash && vAuthorizer[i])
+                    inputFlags |= SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL;
+
                 // Verify signature
-                CScriptCheck check(coin.out, tx, i, flags, cacheSigStore, &txdata);
-                if (pvChecks) {
-                    pvChecks->push_back(CScriptCheck());
-                    check.swap(pvChecks->back());
+                CScriptCheck check(coin.out, tx, i, inputFlags, cacheSigStore, &txdata,
+                                   pqSignatureContext);
+                if (pDeferredChecks) {
+                    pDeferredChecks->push_back(CScriptCheck());
+                    check.swap(pDeferredChecks->back());
                 } else if (!check()) {
-                    if (flags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) {
+                    if (inputFlags & STANDARD_NOT_MANDATORY_VERIFY_FLAGS) {
                         // Check whether the failure was caused by a
                         // non-mandatory script verification check, such as
                         // non-standard DER encodings or non-null dummy
@@ -1646,7 +1872,8 @@ bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsVi
                         // avoid splitting the network between upgraded and
                         // non-upgraded nodes.
                         CScriptCheck check2(coin.out, tx, i,
-                                flags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS, cacheSigStore, &txdata);
+                                inputFlags & ~STANDARD_NOT_MANDATORY_VERIFY_FLAGS,
+                                cacheSigStore, &txdata, pqSignatureContext);
                         if (check2())
                             return state.Invalid(false, REJECT_NONSTANDARD, strprintf("non-mandatory-script-verify-flag (%s)", ScriptErrorString(check.GetScriptError())));
                     }
@@ -1662,7 +1889,7 @@ bool CheckInputs(const CTransaction& tx, CValidationState &state, const CCoinsVi
                 }
             }
 
-            if (cacheFullScriptStore && !pvChecks) {
+            if (fScriptChecks && cacheFullScriptStore && !pDeferredChecks) {
                 // We executed all of the provided scripts, and were told to
                 // cache the result. Do so now.
                 scriptExecutionCache.insert(hashCacheEntry);
@@ -1763,7 +1990,9 @@ enum DisconnectResult
  * @param out The out point that corresponds to the tx input.
  * @return A DisconnectResult as an int
  */
-int ApplyTxInUndo(Coin&& undo, CCoinsViewCache& view, const COutPoint& out, CAssetsCache* assetCache = nullptr)
+static TxAssetDeploymentContext GetTxAssetDeploymentContextLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params);
+
+int ApplyTxInUndo(Coin&& undo, CCoinsViewCache& view, const COutPoint& out, CAssetsCache* assetCache = nullptr, const TxAssetDeploymentContext* pAssetContext = nullptr)
 {
     bool fClean = true;
 
@@ -1798,9 +2027,9 @@ int ApplyTxInUndo(Coin&& undo, CCoinsViewCache& view, const COutPoint& out, CAss
     view.AddCoin(out, std::move(undo), !fClean);
 
     /** RVN START */
-    if (AreAssetsDeployed()) {
+    if (pAssetContext ? pAssetContext->fAssetsDeployed : AreAssetsDeployed()) {
         if (assetCache && fIsAsset) {
-            if (!assetCache->UndoAssetCoin(tempCoin, out))
+            if (!assetCache->UndoAssetCoin(tempCoin, out, pAssetContext))
                 fClean = false;
         }
     }
@@ -1811,9 +2040,164 @@ int ApplyTxInUndo(Coin&& undo, CCoinsViewCache& view, const COutPoint& out, CAss
 
 /** Undo the effects of this block (with given index) on the UTXO set represented by coins.
  *  When FAILED is returned, view is left in an indeterminate state. */
-static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view, CAssetsCache* assetsCache = nullptr, bool ignoreAddressIndex = false, bool databaseMessaging = true)
+/** RVN START */
+/**
+ * Apply the mineable schedule effects of one connected transaction to the
+ * block's mineable layer: coinbase claims, schedule registration, schedule
+ * extension. Validation already happened in CheckTxAssets and
+ * ValidateMineableCoinbaseClaims, so a failure here means corrupt state.
+ */
+static bool ApplyMineableTxEffects(const CTransaction& tx, int nHeight, const uint256& blockHash,
+                                   CAssetsCache* assetsCache, CMineableAssetsView& mineableView, std::string& strReason)
 {
+    // Defense in depth: never change schedule state for a transaction whose
+    // mineable output was not the operation the asset checks validated.
+    if (!tx.IsCoinBase() && !CheckMineableTransactionShape(tx, strReason))
+        return false;
+
+    if (tx.IsCoinBase()) {
+        if (!ApplyMineableCoinbaseClaims(tx, nHeight, assetsCache, mineableView)) {
+            strReason = "bad-mineable-apply";
+            return false;
+        }
+    } else if (tx.IsIssueMineableAsset()) {
+        if (!RegisterMineableScheduleFromTx(tx, nHeight, blockHash, mineableView, assetsCache)) {
+            strReason = "bad-mineable-register";
+            return false;
+        }
+    } else if (tx.IsReissueMineableAsset()) {
+        if (!ExtendMineableScheduleFromTx(tx, nHeight, mineableView)) {
+            strReason = "bad-mineable-extend";
+            return false;
+        }
+    }
+    return true;
+}
+
+/** Record the previous state of every schedule the block changed, then push the layer down. */
+static bool CommitMineableBlockLayer(CMineableAssetsCache& mineableLayer, const uint256& blockHash)
+{
+    if (!mineableLayer.IsDirty())
+        return true;
+    CMineableBlockUndo mineableUndo;
+    if (!mineableLayer.BuildUndo(mineableUndo))
+        return false;
+    if (!mineableLayer.WriteBlockUndo(blockHash, mineableUndo))
+        return false;
+    return mineableLayer.Flush();
+}
+
+/** Record the programs a block changed, then push the layer down. An empty layer is left alone. */
+static bool CommitAnchorBindLayer(CAnchorBindCache& layer, const uint256& blockHash)
+{
+    if (!layer.IsDirty())
+        return true;
+    CAnchorBindBlockUndo undo;
+    if (!layer.BuildUndo(undo))
+        return false;
+    if (!undo.vPrograms.empty() && !layer.WriteBlockUndo(blockHash, undo))
+        return false;
+    return layer.Flush();
+}
+
+/** Restore the programs a block changed. A block that changed none has no record. */
+static bool UndoAnchorBindBlock(const uint256& blockHash, CAnchorBindCache& layer)
+{
+    CAnchorBindBlockUndo undo;
+    if (!layer.ReadBlockUndo(blockHash, undo))
+        return true;
+    for (const CAnchorBindUndo& item : undo.vPrograms)
+        layer.Set(item.key, item.fExisted ? item.state : CAnchorBindState());
+    return layer.EraseBlockUndo(blockHash);
+}
+
+static bool UpdateAnchorBind(const CTransaction& tx, const CCoinsViewCache& inputs, CAnchorBindCache& layer,
+                             int pqActivationHeight, int nHeight, bool fEnforce, CValidationState& state)
+{
+    std::vector<Coin> coins;
+    AnchorBindInputCoins(tx, inputs, coins);
+    if (!CheckPQAnchorBind(tx, coins, layer, pqActivationHeight, nHeight, fEnforce, state))
+        return false;
+    std::string strError;
+    if (!ApplyPQAnchorBind(tx, coins, layer, pqActivationHeight, nHeight, strError))
+        return state.DoS(100, error("%s: %s", __func__, strError), REJECT_INVALID, "bad-pq-pin-state");
+    return true;
+}
+
+static bool CommitAuthChainLayer(CAuthChainCache& layer, const uint256& blockHash)
+{
+    if (!layer.IsDirty())
+        return true;
+    CAuthChainBlockUndo undo;
+    if (!layer.BuildUndo(undo))
+        return false;
+    if ((!undo.vOwners.empty() || !undo.vPreimages.empty()) && !layer.WriteBlockUndo(blockHash, undo))
+        return false;
+    return layer.Flush();
+}
+
+static bool UndoAuthChainBlock(const uint256& blockHash, CAuthChainCache& layer)
+{
+    CAuthChainBlockUndo undo;
+    if (!layer.ReadBlockUndo(blockHash, undo))
+        return true;
+    for (const CAuthOwnerUndo& item : undo.vOwners)
+        layer.SetOwner(item.name, item.fExisted ? item.place : CAuthOwnerPlace());
+    for (const CAuthPreimageUndo& item : undo.vPreimages) {
+        if (item.fExisted)
+            layer.SetPreimage(item.program, item.preimage);
+        else
+            layer.ErasePreimage(item.program);
+    }
+    return layer.EraseBlockUndo(blockHash);
+}
+
+static bool UpdateAuthChain(const CTransaction& tx, const CCoinsViewCache& inputs, CAuthChainCache& layer,
+                            CAnchorBindCache* anchors, int pqActivationHeight, int nHeight, bool fEnforce,
+                            CValidationState& state)
+{
+    class EmptyAnchors : public CAnchorBindView
+    {
+    public:
+        bool Get(const CAnchorBindKey&, CAnchorBindState&) const override { return false; }
+        void Set(const CAnchorBindKey&, const CAnchorBindState&) override {}
+    };
+    std::vector<Coin> coins;
+    AnchorBindInputCoins(tx, inputs, coins);
+    EmptyAnchors empty;
+    const CAnchorBindView& anchorView = anchors ? static_cast<const CAnchorBindView&>(*anchors) : empty;
+    if (!CheckAuthChain(tx, coins, layer, anchorView, pqActivationHeight, nHeight, fEnforce, state))
+        return false;
+    std::set<std::string> touched;
+    std::set<uint256> fresh;
+    std::string strError;
+    if (!ApplyAuthChain(tx, coins, layer, pqActivationHeight, nHeight, touched, fresh, strError))
+        return state.DoS(100, error("%s: %s", __func__, strError), REJECT_INVALID, "bad-txns-assetauth-chain");
+    return true;
+}
+
+/** Restore the schedules a block changed, from the undo record ConnectBlock stored. */
+static bool UndoMineableBlock(const uint256& blockHash, CMineableAssetsView& mineableView)
+{
+    CMineableBlockUndo mineableUndo;
+    if (!mineableView.ReadBlockUndo(blockHash, mineableUndo))
+        return true; // the block changed no schedule
+    for (const auto& item : mineableUndo.vSchedules) {
+        const bool ok = item.fExisted ? mineableView.WriteSchedule(item.schedule)
+                                      : mineableView.EraseSchedule(item.strMineableAsset);
+        if (!ok)
+            return false;
+    }
+    return mineableView.EraseBlockUndo(blockHash);
+}
+/** RVN END */
+
+static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* pindex, CCoinsViewCache& view, CAssetsCache* assetsCache = nullptr, bool ignoreAddressIndex = false, bool databaseMessaging = true, CMineableAssetsView* mineableView = nullptr, CAnchorBindCache* anchorView = nullptr, CAuthChainCache* authView = nullptr)
+{
+    // R-01/F-05: block-contextual deployment state for every asset undo/index guard.
+    const bool fAssetsDeployedCtx = AreAssetsDeployedAt(pindex->pprev);
     bool fClean = true;
+    const TxAssetDeploymentContext assetContext = GetTxAssetDeploymentContextLocked(pindex->pprev, GetParams().GetConsensus());
 
     CBlockUndo blockUndo;
     CDiskBlockPos pos = pindex->GetUndoPos();
@@ -1836,13 +2220,37 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
         error("DisconnectBlock(): block asset undo data inconsistent");
         return DISCONNECT_FAILED;
     }
+
+#ifdef ENABLE_WALLET
+    if (databaseMessaging && fMessaging) {
+        bool hasAssetOutput = false;
+        for (const auto& tx : block.vtx) {
+            for (const auto& output : tx->vout) {
+                if (output.scriptPubKey.IsAssetScript()) {
+                    hasAssetOutput = true;
+                    break;
+                }
+            }
+            if (hasAssetOutput)
+                break;
+        }
+        if (hasAssetOutput && !InvalidateMessageWalletScans()) {
+            error("DisconnectBlock(): failed to invalidate wallet message scans");
+            return DISCONNECT_FAILED;
+        }
+    }
+#endif
     
     std::vector<std::pair<CAddressIndexKey, CAmount> > addressIndex;
     std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue> > addressUnspentIndex;
     std::vector<std::pair<CSpentIndexKey, CSpentIndexValue> > spentIndex;
 
     // undo transactions in reverse order
-    CAssetsCache tempCache(*assetsCache);
+    // A null asset cache restores coins and indexes only. Recovery uses that
+    // when the asset database is still at an older certified tip.
+    std::unique_ptr<CAssetsCache> spendCache;
+    if (assetsCache)
+        spendCache.reset(new CAssetsCache(*assetsCache));
     for (int i = block.vtx.size() - 1; i >= 0; i--) {
         const CTransaction &tx = *(block.vtx[i]);
         uint256 hash = tx.GetHash();
@@ -1878,24 +2286,32 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                     addressUnspentIndex.push_back(std::make_pair(CAddressUnspentKey(1, hashBytes, hash, k), CAddressUnspentValue()));
                 } else {
                     /** RVN START */
-                    if (AreAssetsDeployed()) {
+                    if (assetContext.fAssetsDeployed) {
                         std::string assetName;
                         CAmount assetAmount;
                         uint160 hashBytes;
+                        const int indexType = 1;
 
-                        if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount)) {
+                        if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
 //                            std::cout << "ConnectBlock(): pushing assets onto addressIndex: " << "1" << ", " << hashBytes.GetHex() << ", " << assetName << ", " << pindex->nHeight
 //                                      << ", " << i << ", " << hash.GetHex() << ", " << k << ", " << "true" << ", " << assetAmount << std::endl;
 
                             // undo receiving activity
                             addressIndex.push_back(std::make_pair(
-                                    CAddressIndexKey(1, uint160(hashBytes), assetName, pindex->nHeight, i, hash, k,
+                                    CAddressIndexKey(indexType, uint160(hashBytes), assetName, pindex->nHeight, i, hash, k,
                                                      false), assetAmount));
 
                             // undo unspent index
                             addressUnspentIndex.push_back(
-                                    std::make_pair(CAddressUnspentKey(1, uint160(hashBytes), assetName, hash, k),
+                                    std::make_pair(CAddressUnspentKey(indexType, uint160(hashBytes), assetName, hash, k),
                                                    CAddressUnspentValue()));
+                        } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
+                            // Undo a direct P2AH receive
+                            hashBytes = AssetAuthIndexHash(out.scriptPubKey);
+                            addressIndex.push_back(std::make_pair(
+                                    CAddressIndexKey(3, hashBytes, pindex->nHeight, i, hash, k, false), out.nValue));
+                            addressUnspentIndex.push_back(std::make_pair(
+                                    CAddressUnspentKey(3, hashBytes, hash, k), CAddressUnspentValue()));
                         } else {
                             continue;
                         }
@@ -1912,13 +2328,13 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
             if (!tx.vout[o].scriptPubKey.IsUnspendable()) {
                 COutPoint out(hash, o);
                 Coin coin;
-                bool is_spent = view.SpendCoin(out, &coin, &tempCache); /** RVN START */ /* Pass assetsCache into the SpendCoin function */ /** RVN END */
+                bool is_spent = view.SpendCoin(out, &coin, spendCache.get(), &assetContext); /** RVN START */ /* Pass assetsCache into the SpendCoin function */ /** RVN END */
                 if (!is_spent || tx.vout[o] != coin.out || pindex->nHeight != coin.nHeight || is_coinbase != coin.fCoinBase) {
                     fClean = false; // transaction output mismatch
                 }
 
                 /** RVN START */
-                if (AreAssetsDeployed()) {
+                if (assetContext.fAssetsDeployed) {
                     if (assetsCache) {
                         if (IsScriptTransferAsset(tx.vout[o].scriptPubKey))
                             vAssetTxIndex.emplace_back(o);
@@ -1926,9 +2342,9 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                 }
                 /** RVN START */
             } else {
-                if(AreRestrictedAssetsDeployed()) {
+                if(assetContext.fRestrictedAssetsDeployed) {
                     if (assetsCache) {
-                        if (tx.vout[o].scriptPubKey.IsNullAsset()) {
+                        if (tx.vout[o].scriptPubKey.IsNullAsset(assetContext.fAssetAuthDeployed)) {
                             if (tx.vout[o].scriptPubKey.IsNullAssetVerifierTxDataScript()) {
                                 indexOfRestrictedAssetVerifierString = o;
                             } else {
@@ -1941,7 +2357,21 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
         }
 
         /** RVN START */
-        if (AreAssetsDeployed()) {
+        if (assetContext.fAssetsDeployed) {
+            if (assetsCache && assetContext.fMineableAssetsDeployed && tx.IsIssueMineableAsset()) {
+                // RegisterMineableScheduleFromTx created the mineable asset.
+                CIssueMineable issue;
+                std::string strAddress;
+                if (!IssueMineableFromTransaction(tx, issue, strAddress)) {
+                    error("%s : Failed to get mineable issuance from transaction. TXID : %s", __func__, tx.GetHash().GetHex());
+                    return DISCONNECT_FAILED;
+                }
+                CNewAsset asset(issue.strMineableAsset, 0, issue.nUnits, 0, issue.nHasIPFS, issue.strIPFSHash);
+                if (assetsCache->ContainsAsset(asset.strName) && !assetsCache->RemoveNewAsset(asset, strAddress)) {
+                    error("%s : Failed to remove mineable asset. Asset Name : %s", __func__, asset.strName);
+                    return DISCONNECT_FAILED;
+                }
+            }
             if (assetsCache) {
                 if (tx.IsNewAsset()) {
                     // Remove the newly created asset
@@ -2078,7 +2508,7 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                 for (auto index : vAssetTxIndex) {
                     CAssetTransfer transfer;
                     std::string strAddress;
-                    if (!TransferAssetFromScript(tx.vout[index].scriptPubKey, transfer, strAddress)) {
+                    if (!TransferAssetFromScript(tx.vout[index].scriptPubKey, transfer, strAddress, assetContext.fTransferScriptsSizeDeployed)) {
                         error("%s : Failed to get transfer asset from transaction. CTxOut : %s", __func__,
                               tx.vout[index].ToString());
                         return DISCONNECT_FAILED;
@@ -2093,23 +2523,21 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
                     }
 
                     // Undo messages
-                    if (AreMessagesDeployed() && fMessaging && databaseMessaging && !transfer.message.empty() &&
+                    if (assetContext.fMessagesDeployed && fMessaging && databaseMessaging && !transfer.message.empty() &&
                         (IsAssetNameAnOwner(transfer.strName) || IsAssetNameAnMsgChannel(transfer.strName))) {
 
                         LOCK(cs_messaging);
-                        if (IsChannelSubscribed(transfer.strName)) {
-                            OrphanMessage(COutPoint(hash, index));
-                        }
+                        OrphanMessage(COutPoint(hash, index));
                     }
                 }
 
-                if (AreRestrictedAssetsDeployed()) {
+                if (assetContext.fRestrictedAssetsDeployed) {
                     // Because of the strict rules for allowing the null asset tx types into a transaction.
                     // We know that if these are in a transaction, that they are valid null asset tx, and can be reversed
                     for (auto index: vNullAssetTxIndex) {
                         CScript script = tx.vout[index].scriptPubKey;
 
-                        if (script.IsNullAssetTxDataScript()) {
+                        if (script.IsNullAssetTxDataScript(assetContext.fAssetAuthDeployed)) {
                             CNullAssetTxData data;
                             std::string address;
                             if (!AssetNullDataFromScript(script, data, address)) {
@@ -2169,7 +2597,7 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
             for (unsigned int j = tx.vin.size(); j-- > 0;) {
                 const COutPoint &out = tx.vin[j].prevout;
                 Coin &undo = txundo.vprevout[j];
-                int res = ApplyTxInUndo(std::move(undo), view, out, assetsCache); /** RVN START */ /* Pass assetsCache into ApplyTxInUndo function */ /** RVN END */
+                int res = ApplyTxInUndo(std::move(undo), view, out, assetsCache, &assetContext); /** RVN START */ /* Pass assetsCache into ApplyTxInUndo function */ /** RVN END */
                 if (res == DISCONNECT_FAILED) return DISCONNECT_FAILED;
                 fClean = fClean && res != DISCONNECT_UNCLEAN;
 
@@ -2203,29 +2631,39 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
 
                     } else if (prevout.scriptPubKey.IsPayToPublicKey()) {
                         uint160 hashBytes(Hash160(prevout.scriptPubKey.begin()+1, prevout.scriptPubKey.end()-1));
-                        addressIndex.push_back(std::make_pair(CAddressIndexKey(1, hashBytes, pindex->nHeight, i, hash, j, false), prevout.nValue));
-                        addressUnspentIndex.push_back(std::make_pair(CAddressUnspentKey(1, hashBytes, hash, j), CAddressUnspentValue()));
+                        // undo spending activity and restore the unspent entry, as for P2PKH
+                        addressIndex.push_back(std::make_pair(CAddressIndexKey(1, hashBytes, pindex->nHeight, i, hash, j, true), prevout.nValue * -1));
+                        addressUnspentIndex.push_back(std::make_pair(CAddressUnspentKey(1, hashBytes, input.prevout.hash, input.prevout.n), CAddressUnspentValue(prevout.nValue, prevout.scriptPubKey, undo.nHeight)));
                     } else {
                         /** RVN START */
-                        if (AreAssetsDeployed()) {
+                        if (assetContext.fAssetsDeployed) {
                             std::string assetName;
                             CAmount assetAmount;
                             uint160 hashBytes;
+                            const int indexType = 1;
 
-                            if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount)) {
+                            if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
 //                                std::cout << "ConnectBlock(): pushing assets onto addressIndex: " << "1" << ", " << hashBytes.GetHex() << ", " << assetName << ", " << pindex->nHeight
 //                                          << ", " << i << ", " << hash.GetHex() << ", " << j << ", " << "true" << ", " << assetAmount * -1 << std::endl;
 
                                 // undo spending activity
                                 addressIndex.push_back(std::make_pair(
-                                        CAddressIndexKey(1, uint160(hashBytes), assetName, pindex->nHeight, i, hash, j,
+                                        CAddressIndexKey(indexType, uint160(hashBytes), assetName, pindex->nHeight, i, hash, j,
                                                          true), assetAmount * -1));
 
                                 // restore unspent index
                                 addressUnspentIndex.push_back(std::make_pair(
-                                        CAddressUnspentKey(1, uint160(hashBytes), assetName, input.prevout.hash,
+                                        CAddressUnspentKey(indexType, uint160(hashBytes), assetName, input.prevout.hash,
                                                            input.prevout.n),
                                         CAddressUnspentValue(assetAmount, prevout.scriptPubKey, undo.nHeight)));
+                            } else if (prevout.scriptPubKey.IsPayToAssetAuthHash()) {
+                                // Undo a direct P2AH spend
+                                hashBytes = AssetAuthIndexHash(prevout.scriptPubKey);
+                                addressIndex.push_back(std::make_pair(
+                                        CAddressIndexKey(3, hashBytes, pindex->nHeight, i, hash, j, true), prevout.nValue * -1));
+                                addressUnspentIndex.push_back(std::make_pair(
+                                        CAddressUnspentKey(3, hashBytes, input.prevout.hash, input.prevout.n),
+                                        CAddressUnspentValue(prevout.nValue, prevout.scriptPubKey, undo.nHeight)));
                             } else {
                                 continue;
                             }
@@ -2239,6 +2677,22 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
     }
 
 
+    /** RVN START */
+    if (mineableView && assetContext.fMineableAssetsDeployed &&
+        !UndoMineableBlock(pindex->GetBlockHash(), *mineableView)) {
+        error("%s: failed to restore mineable schedules for %s", __func__, pindex->GetBlockHash().ToString());
+        return DISCONNECT_FAILED;
+    }
+    if (anchorView && !UndoAnchorBindBlock(pindex->GetBlockHash(), *anchorView)) {
+        error("%s: failed to restore PQ anchor bind state for %s", __func__, pindex->GetBlockHash().ToString());
+        return DISCONNECT_FAILED;
+    }
+    if (authView && !UndoAuthChainBlock(pindex->GetBlockHash(), *authView)) {
+        error("%s: failed to restore authorization chain state for %s", __func__, pindex->GetBlockHash().ToString());
+        return DISCONNECT_FAILED;
+    }
+    /** RVN END */
+
     // move best block pointer to prevout block
     view.SetBestBlock(pindex->pprev->GetBlockHash());
 
@@ -2251,6 +2705,12 @@ static DisconnectResult DisconnectBlock(const CBlock& block, const CBlockIndex* 
             error("Failed to write address unspent index");
             return DISCONNECT_FAILED;
         }
+    }
+
+    // The entries built above are null, which erases them: these coins are unspent again.
+    if (!ignoreAddressIndex && fSpentIndex && !pblocktree->UpdateSpentIndex(spentIndex)) {
+        error("Failed to update spent index");
+        return DISCONNECT_FAILED;
     }
 
     return fClean ? DISCONNECT_OK : DISCONNECT_UNCLEAN;
@@ -2291,13 +2751,241 @@ void ThreadScriptCheck() {
 // Protected by cs_main
 VersionBitsCache versionbitscache;
 
+static bool IsTransferOverflowCheckActiveLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    return VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_TRANSFER_OVERFLOW, versionbitscache) == THRESHOLD_ACTIVE;
+}
+
+bool IsTransferOverflowCheckActive(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    LOCK(cs_main);
+    return IsTransferOverflowCheckActiveLocked(pindexPrev, params);
+}
+
+static bool IsPQHybridActiveLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    // Test chains may explicitly force-enable RIP-25; mainnet follows BIP9.
+    if (params.nPQHybridEnabled)
+        return true;
+    return VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_PQ_HYBRID, versionbitscache) == THRESHOLD_ACTIVE;
+}
+
+bool IsPQWitnessDiscountActive(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    return IsPQHybridActiveLocked(pindexPrev, params);
+}
+
+static bool IsPQWitnessV2Prevout(const CScript& scriptPubKey)
+{
+    int witnessVersion = -1;
+    std::vector<unsigned char> witnessProgram;
+    return scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 2 && witnessProgram.size() == 32;
+}
+
+static bool IsPQWitnessV3Prevout(const CScript& scriptPubKey)
+{
+    int witnessVersion = -1;
+    std::vector<unsigned char> witnessProgram;
+    return scriptPubKey.IsWitnessProgram(witnessVersion, witnessProgram) &&
+           witnessVersion == 3 && witnessProgram.size() == 32;
+}
+
+static int64_t GetContextualPQWitnessDiscount(const CTransaction& tx, const CCoinsViewCache& view)
+{
+    int64_t discount = 0;
+    for (const auto& txin : tx.vin) {
+        const Coin& coin = view.AccessCoin(txin.prevout);
+        if (coin.IsSpent())
+            continue;
+        if (IsPQWitnessV2Prevout(coin.out.scriptPubKey))
+            discount += GetPQWitnessInputDiscount(txin);
+        else if (IsPQWitnessV3Prevout(coin.out.scriptPubKey))
+            discount += GetPQScriptWitnessInputDiscount(txin);
+    }
+    return discount;
+}
+
+int64_t GetContextualTransactionWeight(const CTransaction& tx, const CCoinsViewCache& view, bool pqWitnessDiscountActive)
+{
+    const int64_t standardWeight = ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION | SERIALIZE_TRANSACTION_NO_WITNESS) * (WITNESS_SCALE_FACTOR - 1)
+                                 + ::GetSerializeSize(tx, SER_NETWORK, PROTOCOL_VERSION);
+    return standardWeight - (pqWitnessDiscountActive ? GetContextualPQWitnessDiscount(tx, view) : 0);
+}
+
+static int GetPQHybridActivationHeightLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    if (params.nPQHybridEnabled)
+        return 0;
+    if (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_PQ_HYBRID, versionbitscache) != THRESHOLD_ACTIVE)
+        return -1;
+    return VersionBitsStateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ_HYBRID, versionbitscache);
+}
+
+static int GetPQAssetActivationHeightLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    if (VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_PQ_ASSETS, versionbitscache) != THRESHOLD_ACTIVE ||
+        VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_TRANSFER_SCRIPT_SIZE, versionbitscache) != THRESHOLD_ACTIVE)
+        return -1;
+    const int nativeHeight = GetPQHybridActivationHeightLocked(pindexPrev, params);
+    if (nativeHeight < 0)
+        return -1;
+    const int assetHeight = VersionBitsStateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_PQ_ASSETS, versionbitscache);
+    const int transferHeight = VersionBitsStateSinceHeight(pindexPrev, params, Consensus::DEPLOYMENT_TRANSFER_SCRIPT_SIZE, versionbitscache);
+    return std::max(nativeHeight, std::max(assetHeight, transferHeight));
+}
+
+int GetPQAssetActivationHeightForPrev(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    return GetPQAssetActivationHeightLocked(pindexPrev, params);
+}
+
+static unsigned int GetMaxBlockWeightForPrevLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    const int activationHeight = GetPQHybridActivationHeightLocked(pindexPrev, params);
+    if (activationHeight < 0)
+        return MAX_BLOCK_WEIGHT_RIP2;
+
+    const int candidateHeight = pindexPrev ? pindexPrev->nHeight + 1 : 0;
+    assert(params.nPowTargetSpacing > 0);
+    const int64_t blocksPerYear = (365LL * 24 * 60 * 60) / params.nPowTargetSpacing;
+    if ((int64_t)candidateHeight >= (int64_t)activationHeight + blocksPerYear)
+        return MAX_BLOCK_WEIGHT_RIP25_PHASE2;
+    return MAX_BLOCK_WEIGHT_RIP25_PHASE1;
+}
+
+static unsigned int GetMaxBlockSerializedSizeForPrevLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    const unsigned int activeWeightLimit = GetMaxBlockWeightForPrevLocked(pindexPrev, params);
+    if (activeWeightLimit == MAX_BLOCK_WEIGHT_RIP25_PHASE2)
+        return MAX_BLOCK_SERIALIZED_SIZE_RIP25_PHASE2;
+    if (activeWeightLimit == MAX_BLOCK_WEIGHT_RIP25_PHASE1)
+        return MAX_BLOCK_SERIALIZED_SIZE_RIP25_PHASE1;
+    return MAX_BLOCK_SERIALIZED_SIZE_RIP2;
+}
+
+static TxAssetDeploymentContext GetTxAssetDeploymentContextLocked(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    AssertLockHeld(cs_main);
+    const ThresholdState transferState = VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_TRANSFER_SCRIPT_SIZE, versionbitscache);
+    const ThresholdState enforcedValuesState = VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_ENFORCE_VALUE, versionbitscache);
+    const ThresholdState coinbaseAssetsState = VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_COINBASE_ASSETS, versionbitscache);
+    const ThresholdState assetsState = VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_ASSETS, versionbitscache);
+    const ThresholdState rip5State = VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_MSG_REST_ASSETS, versionbitscache);
+    const ThresholdState assetAuthState = VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_P2AH, versionbitscache);
+    const ThresholdState mineableState = VersionBitsState(pindexPrev, params, Consensus::DEPLOYMENT_MINEABLE_ASSETS, versionbitscache);
+    return {
+        transferState == THRESHOLD_ACTIVE,
+        enforcedValuesState == THRESHOLD_LOCKED_IN || enforcedValuesState == THRESHOLD_ACTIVE,
+        coinbaseAssetsState == THRESHOLD_ACTIVE,
+        assetsState == THRESHOLD_ACTIVE,
+        rip5State == THRESHOLD_ACTIVE,
+        rip5State == THRESHOLD_ACTIVE,
+        assetAuthState == THRESHOLD_ACTIVE,
+        mineableState == THRESHOLD_ACTIVE,
+        assetAuthState == THRESHOLD_ACTIVE ? GetPQAssetActivationHeightLocked(pindexPrev, params) : -1,
+    };
+}
+
+bool CollectConfirmedAssetMessages(const CBlock& block, const CBlockIndex* pindex,
+                                   std::set<CMessage>& messages)
+{
+    AssertLockHeld(cs_main);
+    if (!pindex || !pindex->pprev)
+        return false;
+    const TxAssetDeploymentContext context = GetTxAssetDeploymentContextLocked(
+        pindex->pprev, GetParams().GetConsensus());
+    if (!context.fMessagesDeployed)
+        return true;
+
+    bool hasCandidate = false;
+    for (const auto& tx : block.vtx) {
+        for (const CTxOut& output : tx->vout) {
+            CAssetOutputEntry data;
+            if (GetAssetData(output.scriptPubKey, data, &context) &&
+                data.type == TX_TRANSFER_ASSET && !data.message.empty() &&
+                (IsAssetNameAnOwner(data.assetName) ||
+                 IsAssetNameAnMsgChannel(data.assetName))) {
+                hasCandidate = true;
+                break;
+            }
+        }
+        if (hasCandidate)
+            break;
+    }
+    if (!hasCandidate)
+        return true;
+
+    CBlockUndo undo;
+    if (pindex->GetUndoPos().IsNull() ||
+        !UndoReadFromDisk(undo, pindex->GetUndoPos(), pindex->pprev->GetBlockHash()) ||
+        undo.vtxundo.size() + 1 != block.vtx.size())
+        return false;
+
+    for (size_t txIndex = 1; txIndex < block.vtx.size(); ++txIndex) {
+        const CTransaction& tx = *block.vtx[txIndex];
+        const CTxUndo& txUndo = undo.vtxundo[txIndex - 1];
+        if (txUndo.vprevout.size() != tx.vin.size())
+            return false;
+        std::map<std::string, std::string> inputAddresses;
+        for (const Coin& input : txUndo.vprevout) {
+            if (!input.IsAsset())
+                continue;
+            CAssetOutputEntry data;
+            if (!GetAssetData(input.out.scriptPubKey, data, &context))
+                return false;
+            inputAddresses.emplace(data.assetName, EncodeDestination(data.destination));
+        }
+        for (size_t outputIndex = 0; outputIndex < tx.vout.size(); ++outputIndex) {
+            CAssetOutputEntry data;
+            if (!GetAssetData(tx.vout[outputIndex].scriptPubKey, data, &context) ||
+                data.type != TX_TRANSFER_ASSET || data.message.empty() ||
+                (!IsAssetNameAnOwner(data.assetName) &&
+                 !IsAssetNameAnMsgChannel(data.assetName)) ||
+                (data.expireTime != 0 && data.expireTime <= block.nTime))
+                continue;
+            const auto sender = inputAddresses.find(data.assetName);
+            if (sender == inputAddresses.end() ||
+                sender->second != EncodeDestination(data.destination))
+                continue;
+            CMessage message(COutPoint(tx.GetHash(), outputIndex), data.assetName,
+                             data.message, data.expireTime, block.nTime);
+            message.nBlockHeight = pindex->nHeight;
+            if (data.expireTime != 0 && data.expireTime <= GetTime())
+                message.status = MessageStatus::EXPIRED;
+            messages.insert(message);
+        }
+    }
+    return true;
+}
+
+unsigned int GetMaxBlockWeightForPrev(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    LOCK(cs_main);
+    return GetMaxBlockWeightForPrevLocked(pindexPrev, params);
+}
+
+unsigned int GetMaxBlockSerializedSizeForPrev(const CBlockIndex* pindexPrev, const Consensus::Params& params)
+{
+    LOCK(cs_main);
+    return GetMaxBlockSerializedSizeForPrevLocked(pindexPrev, params);
+}
+
 int32_t ComputeBlockVersion(const CBlockIndex* pindexPrev, const Consensus::Params& params)
 {
     LOCK(cs_main);
     int32_t nVersion = VERSIONBITS_TOP_BITS;
 
     /** If the assets are deployed now. We need to use the correct block version */
-    if (AreAssetsDeployed())
+    if (GetTxAssetDeploymentContextLocked(pindexPrev, params).fAssetsDeployed)
         nVersion = VERSIONBITS_TOP_BITS_ASSETS;
 
     for (int i = 0; i < (int)Consensus::MAX_VERSION_BITS_DEPLOYMENTS; i++) {
@@ -2367,6 +3055,17 @@ static unsigned int GetBlockScriptFlags(const CBlockIndex* pindex, const Consens
     		flags |= SCRIPT_VERIFY_NULLDUMMY;
     }
 
+    // RIP-25: enforce ML-DSA witness-v2 rules only when the deployment is active.
+    if (IsPQHybridActiveLocked(pindex->pprev, consensusparams)) {
+        flags |= SCRIPT_VERIFY_PQ_HYBRID;
+    }
+
+    // RIP-25: native witness-v4 P2AH needs both P2AH and the PQ asset rules.
+    if (AreAssetAuthDeployedAt(pindex->pprev) &&
+        GetPQAssetActivationHeightLocked(pindex->pprev, consensusparams) >= 0) {
+        flags |= SCRIPT_VERIFY_ASSETAUTH_V4;
+    }
+
     return flags;
 }
 
@@ -2381,12 +3080,112 @@ static int64_t nTimeCallbacks = 0;
 static int64_t nTimeTotal = 0;
 static int64_t nBlocksTotal = 0;
 
+static bool ContextualCheckBlock(const CBlock& block, CValidationState& state,
+                                 const Consensus::Params& consensusParams,
+                                 const CBlockIndex* pindexPrev, CAssetsCache* assetCache);
+
+#ifdef ENABLE_WALLET
+static void CollectRestrictedEvents(const CBlock& block,
+                                    std::vector<std::pair<std::string, CNullAssetTxData>>& events)
+{
+    for (const auto& tx : block.vtx) {
+        for (const auto& output : tx->vout) {
+            CNullAssetTxData data;
+            std::string address;
+            if (AssetNullDataFromScript(output.scriptPubKey, data, address))
+                events.emplace_back(address, data);
+        }
+    }
+}
+
+bool BackfillMyRestrictedIndex(const CChainParams& chainparams)
+{
+    static bool incompleteChecked = false;
+    LOCK(cs_main);
+    if (!pmyrestricteddb)
+        return true;
+
+    char state = 0;
+    uint256 indexedTip;
+    const bool hasState = pmyrestricteddb->ReadRestrictedIndexState(state);
+    const bool hasTip = pmyrestricteddb->ReadRestrictedIndexTip(indexedTip);
+    const uint256 activeTip = chainActive.Tip() ? chainActive.Tip()->GetBlockHash() : uint256();
+    if (hasState && state == 'C' && hasTip && indexedTip == activeTip)
+        return true;
+    if (hasState && state == 'P' && incompleteChecked)
+        return true;
+
+    int startHeight = 0;
+    bool reset = !hasState || (state != 'C' && state != 'S') || !hasTip;
+    if (!reset && !indexedTip.IsNull()) {
+        const auto found = mapBlockIndex.find(indexedTip);
+        if (found == mapBlockIndex.end() || !chainActive.Contains(found->second)) {
+            reset = true;
+        } else {
+            startHeight = found->second->nHeight + 1;
+        }
+    }
+
+    for (int height = reset ? 0 : startHeight; height <= chainActive.Height(); ++height) {
+        const CBlockIndex* pindex = chainActive[height];
+        if (GetTxAssetDeploymentContextLocked(pindex->pprev, chainparams.GetConsensus()).fRestrictedAssetsDeployed &&
+            !(pindex->nStatus & BLOCK_HAVE_DATA)) {
+            LogPrintf("Restricted address history is incomplete: block %d is pruned or missing\n", height);
+            incompleteChecked = true;
+            return pmyrestricteddb->WriteRestrictedIndexState('P');
+        }
+    }
+
+    if (reset) {
+        LogPrintf("Rebuilding restricted address index from active chain\n");
+        if (!pmyrestricteddb->WriteRestrictedIndexState('N') ||
+            !pmyrestricteddb->EraseAllRestrictedEvents() ||
+            !pmyrestricteddb->WriteRestrictedIndexTip(uint256()) ||
+            !pmyrestricteddb->WriteRestrictedIndexState('S'))
+            return error("BackfillMyRestrictedIndex(): could not reset restricted address index");
+    } else if (!pmyrestricteddb->WriteRestrictedIndexState('S')) {
+        return error("BackfillMyRestrictedIndex(): could not mark scan in progress");
+    }
+
+    for (int height = startHeight; height <= chainActive.Height(); ++height) {
+        boost::this_thread::interruption_point();
+        if (ShutdownRequested())
+            return false;
+        const CBlockIndex* pindex = chainActive[height];
+        if (GetTxAssetDeploymentContextLocked(pindex->pprev, chainparams.GetConsensus()).fRestrictedAssetsDeployed) {
+            CBlock block;
+            if (!ReadBlockFromDisk(block, pindex, chainparams.GetConsensus())) {
+                LogPrintf("Restricted address history is incomplete: block %d cannot be read\n", height);
+                incompleteChecked = true;
+                return pmyrestricteddb->WriteRestrictedIndexState('P');
+            }
+            std::vector<std::pair<std::string, CNullAssetTxData>> events;
+            CollectRestrictedEvents(block, events);
+            if (!events.empty() &&
+                !pmyrestricteddb->WriteRestrictedBlock(events, block.nTime, pindex->GetBlockHash()))
+                return error("BackfillMyRestrictedIndex(): failed writing block %d", height);
+        }
+        if ((height % 256) == 0 && !pmyrestricteddb->WriteRestrictedIndexTip(pindex->GetBlockHash()))
+            return error("BackfillMyRestrictedIndex(): failed checkpointing block %d", height);
+    }
+
+    if (!pmyrestricteddb->WriteRestrictedIndexTip(activeTip) ||
+        !pmyrestricteddb->WriteRestrictedIndexState('C'))
+        return error("BackfillMyRestrictedIndex(): could not finish restricted address index");
+    return true;
+}
+#endif
+
 /** Apply the effects of this block (with given index) on the UTXO set represented by coins.
  *  Validity checks that depend on the UTXO set are also done; ConnectBlock()
  *  can fail if those validity checks fail (among other reasons). */
 static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockIndex* pindex,
-                  CCoinsViewCache& view, const CChainParams& chainparams, CAssetsCache* assetsCache = nullptr, bool fJustCheck = false, bool ignoreAddressIndex = false)
+                  CCoinsViewCache& view, const CChainParams& chainparams, CAssetsCache* assetsCache = nullptr, bool fJustCheck = false, bool ignoreAddressIndex = false,
+                  CMineableAssetsView* mineableBase = nullptr, CAnchorBindCache* anchorBase = nullptr,
+                  CAuthChainCache* authBase = nullptr)
 {
+    // R-01/F-05: block-contextual deployment state for consensus checks and index writers.
+    const bool fAssetsDeployedCtx = AreAssetsDeployedAt(pindex->pprev);
 
     AssertLockHeld(cs_main);
     assert(pindex);
@@ -2410,6 +3209,11 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
             view.SetBestBlock(pindex->GetBlockHash());
         return true;
     }
+
+    // Recheck candidate-parent rules when reconnecting a stored block.
+    // CheckBlock's cached structural result is intentionally not sufficient.
+    if (!ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindex->pprev, assetsCache))
+        return error("%s: Consensus::ContextualCheckBlock: %s", __func__, FormatStateMessage(state));
 
     nBlocksTotal++;
 
@@ -2486,8 +3290,14 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     		nLockTimeFlags |= LOCKTIME_VERIFY_SEQUENCE;
     }
 
-    // Get the script flags for this block
+    // Get the script flags and active resource limits for this block.
     unsigned int flags = GetBlockScriptFlags(pindex, chainparams.GetConsensus());
+    const bool pqWitnessDiscountActive = IsPQWitnessDiscountActive(pindex->pprev, chainparams.GetConsensus());
+    const bool transferOverflowActive = IsTransferOverflowCheckActiveLocked(pindex->pprev, chainparams.GetConsensus());
+    const int pqAssetActivationHeight = GetPQAssetActivationHeightLocked(pindex->pprev, chainparams.GetConsensus());
+    const TxAssetDeploymentContext assetContext = GetTxAssetDeploymentContextLocked(pindex->pprev, chainparams.GetConsensus());
+    const unsigned int activeBlockWeightLimit = GetMaxBlockWeightForPrevLocked(pindex->pprev, chainparams.GetConsensus());
+    int64_t contextualBlockWeight = GetBlockWeight(block);
 
     int64_t nTime2 = GetTimeMicros(); nTimeForks += nTime2 - nTime1;
     LogPrint(BCLog::BENCH, "    - Fork checks: %.2fms [%.2fs (%.2fms/blk)]\n", MILLI * (nTime2 - nTime1), nTimeForks * MICRO, nTimeForks * MILLI / nBlocksTotal);
@@ -2495,7 +3305,8 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
     CBlockUndo blockundo;
     std::vector<std::pair<std::string, CBlockAssetUndo> > vUndoAssetData;
 
-    CCheckQueueControl<CScriptCheck> control(fScriptChecks && nScriptCheckThreads ? &scriptcheckqueue : nullptr);
+    const bool fQueueScriptChecks = fScriptChecks && nScriptCheckThreads;
+    CCheckQueueControl<CScriptCheck> control(fQueueScriptChecks ? &scriptcheckqueue : nullptr);
 
     std::vector<int> prevheights;
     CAmount nFees = 0;
@@ -2514,20 +3325,72 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
 
     std::set<CMessage> setMessages;
     std::vector<std::pair<std::string, CNullAssetTxData>> myNullAssetData;
+
+    /** RVN START */
+    // Mineable schedules change on a layer of their own. It is pushed into
+    // mineableBase only once the whole block connected, together with an
+    // undo record, so template checks and failed blocks leave no trace and
+    // DisconnectBlock can restore the previous schedules.
+    CMineableAssetsView* mineableTip = pmineablecache ? static_cast<CMineableAssetsView*>(pmineablecache)
+                                                      : static_cast<CMineableAssetsView*>(pmineabledb);
+    CMineableAssetsCache mineableLayer(mineableBase ? mineableBase : mineableTip);
+    const bool fMineableCtx = assetContext.fMineableAssetsDeployed && assetsCache && (mineableBase || mineableTip);
+    // PQ anchor bind uses the same layering: a failed or template block leaves the tip unchanged.
+    // VerifyDB passes its own throwaway layers so reconnecting old blocks never
+    // touches the tip state or its best-block markers.
+    CAnchorBindCache* anchorParent = anchorBase ? anchorBase : panchorbindcache;
+    CAuthChainCache* authParent = authBase ? authBase : pauthchaincache;
+    std::unique_ptr<CAnchorBindCache> anchorLayer(anchorParent ? new CAnchorBindCache(anchorParent) : nullptr);
+    std::unique_ptr<CAuthChainCache> authLayer(authParent ? new CAuthChainCache(authParent) : nullptr);
+    if (fMineableCtx) {
+        if (!ProcessMineableMaturityAtHeight(pindex->nHeight, mineableLayer)) {
+            return state.DoS(100, error("%s: failed to process mineable maturity", __func__),
+                             REJECT_INVALID, "bad-mineable-maturity");
+        }
+    }
+    /** RVN END */
+
     for (unsigned int i = 0; i < block.vtx.size(); i++)
     {
         const CTransaction &tx = *(block.vtx[i]);
         const uint256 txhash = tx.GetHash();
 
+        if (i == 0 && fMineableCtx) {
+            if (!ValidateMineableCoinbaseClaims(tx, pindex->nHeight, assetsCache, mineableLayer, state)) {
+                return state.DoS(100, error("%s: invalid mineable coinbase claims: %s", __func__, state.GetRejectReason()),
+                                 REJECT_INVALID, "bad-mineable-coinbase");
+            }
+        }
+
         nInputs += tx.vin.size();
+
+        bool hasProtectedAssetInput = false;
+        if (tx.IsCoinBase() &&
+            !Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight, nullptr, assetContext.fAssetAuthDeployed)) {
+            state.SetFailedTransaction(txhash);
+            return false;
+        }
 
         if (!tx.IsCoinBase())
         {
             CAmount txfee = 0;
-            if (!Consensus::CheckTxInputs(tx, state, view, pindex->nHeight, txfee)) {
+            if (!Consensus::CheckTxInputs(tx, state, view, pindex->nHeight, txfee, &assetContext)) {
                 state.SetFailedTransaction(tx.GetHash());
                 return error("%s: Consensus::CheckTxInputs: %s, %s", __func__, tx.GetHash().ToString(), FormatStateMessage(state));
             }
+            if (!Consensus::CheckTxPQAssets(tx, state, view, pqAssetActivationHeight,
+                                            &hasProtectedAssetInput, assetContext.fAssetAuthDeployed)) {
+                state.SetFailedTransaction(txhash);
+                return false;
+            }
+
+            // RIP-25 consensus weight: preserve the approved 8x discount, but
+            // grant it only to an input that actually spends a witness-v2
+            // 32-byte program. This prevents unrelated/future witness stacks
+            // from obtaining the PQ discount merely by matching ML-DSA sizes.
+            if (pqWitnessDiscountActive)
+                contextualBlockWeight -= GetContextualPQWitnessDiscount(tx, view);
+
             nFees += txfee;
             if (!MoneyRange(nFees)) {
                 return state.DoS(100, error("%s: accumulated fee in the block out of range.", __func__),
@@ -2535,20 +3398,27 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
             }
 
             /** RVN START */
-            if (!AreAssetsDeployed()) {
+            if (!assetContext.fAssetsDeployed) {
                 for (auto out : tx.vout)
-                    if (out.scriptPubKey.IsAssetScript())
+                    if (out.scriptPubKey.IsAssetScript(assetContext.fMineableAssetsDeployed))
                         return state.DoS(100, error("%s : Received Block with tx that contained an asset when assets wasn't active", __func__), REJECT_INVALID, "bad-txns-assets-not-active");
                     else if (out.scriptPubKey.IsNullAsset())
                         return state.DoS(100, error("%s : Received Block with tx that contained an null asset data tx when assets wasn't active", __func__), REJECT_INVALID, "bad-txns-null-data-assets-not-active");
             }
 
-            if (AreAssetsDeployed()) {
+            if (assetContext.fAssetsDeployed) {
                 std::vector<std::pair<std::string, uint256>> vReissueAssets;
-                if (!Consensus::CheckTxAssets(tx, state, view, assetsCache, false, vReissueAssets, false, &setMessages, block.nTime, &myNullAssetData)) {
+                if (!Consensus::CheckTxAssets(tx, state, view, assetsCache, false, vReissueAssets, transferOverflowActive, false, &setMessages, block.nTime, &myNullAssetData, &assetContext, AreAssetAuthDeployedAt(pindex->pprev), fMineableCtx ? &mineableLayer : nullptr)) {
                     state.SetFailedTransaction(tx.GetHash());
                     return error("%s: Consensus::CheckTxAssets: %s, %s", __func__, tx.GetHash().ToString(),
                                  FormatStateMessage(state));
+                }
+                std::string strMineableError;
+                if (assetContext.fMineableAssetsDeployed &&
+                    !CheckMineableOwnerRules(tx, view, assetContext.fAssetAuthDeployed, pqAssetActivationHeight, strMineableError)) {
+                    state.SetFailedTransaction(tx.GetHash());
+                    return state.DoS(100, error("%s: %s, %s", __func__, tx.GetHash().ToString(), strMineableError),
+                                     REJECT_INVALID, strMineableError);
                 }
             }
 
@@ -2590,13 +3460,17 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
                         addressType = 1;
                     } else {
                         /** RVN START */
-                        if (AreAssetsDeployed()) {
+                        if (assetContext.fAssetsDeployed) {
                             hashBytes.SetNull();
                             addressType = 0;
 
-                            if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount)) {
+                            if (ParseAssetScript(prevout.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
                                 addressType = 1;
                                 isAsset = true;
+                            } else if (prevout.scriptPubKey.IsPayToAssetAuthHash()) {
+                                // Direct P2AH spend: index under Hash160 of the 32-byte P2AH program
+                                hashBytes = AssetAuthIndexHash(prevout.scriptPubKey);
+                                addressType = 3;
                             }
                         }
                         /** RVN END */
@@ -2648,7 +3522,12 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         {
             std::vector<CScriptCheck> vChecks;
             bool fCacheResults = fJustCheck; /* Don't cache results if we're actually connecting blocks (still consult the cache, though) */
-            if (!CheckInputs(tx, state, view, fScriptChecks, flags, fCacheResults, fCacheResults, txdata[i], nScriptCheckThreads ? &vChecks : nullptr))
+            // A protected asset requires both its classical script and the
+            // matching native witness-v2 anchor, including under assumevalid.
+            if (!CheckInputs(tx, state, view, fScriptChecks || hasProtectedAssetInput, flags, fCacheResults,
+                             fCacheResults, txdata[i],
+                             fQueueScriptChecks ? &vChecks : nullptr,
+                             chainparams.GetConsensus().pqSignatureContext, AreAssetAuthDeployedAt(pindex->pprev)))
                 return error("ConnectBlock(): CheckInputs on %s failed with %s",
                     tx.GetHash().ToString(), FormatStateMessage(state));
             control.Add(vChecks);
@@ -2686,25 +3565,34 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
                                                                                       pindex->nHeight)));
                 } else {
                     /** RVN START */
-                    if (AreAssetsDeployed()) {
+                    if (assetContext.fAssetsDeployed) {
                         std::string assetName;
                         CAmount assetAmount;
                         uint160 hashBytes;
+                        const int indexType = 1;
 
-                        if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount)) {
+                        if (ParseAssetScript(out.scriptPubKey, hashBytes, assetName, assetAmount, &assetContext)) {
 //                            std::cout << "ConnectBlock(): pushing assets onto addressIndex: " << "1" << ", " << hashBytes.GetHex() << ", " << assetName << ", " << pindex->nHeight
 //                                      << ", " << i << ", " << txhash.GetHex() << ", " << k << ", " << "true" << ", " << assetAmount << std::endl;
 
                             // record receiving activity
                             addressIndex.push_back(std::make_pair(
-                                    CAddressIndexKey(1, hashBytes, assetName, pindex->nHeight, i, txhash, k, false),
+                                    CAddressIndexKey(indexType, hashBytes, assetName, pindex->nHeight, i, txhash, k, false),
                                     assetAmount));
 
                             // record unspent output
                             addressUnspentIndex.push_back(
-                                    std::make_pair(CAddressUnspentKey(1, hashBytes, assetName, txhash, k),
+                                    std::make_pair(CAddressUnspentKey(indexType, hashBytes, assetName, txhash, k),
                                                    CAddressUnspentValue(assetAmount, out.scriptPubKey,
                                                                         pindex->nHeight)));
+                        } else if (out.scriptPubKey.IsPayToAssetAuthHash()) {
+                            // Direct P2AH output: index the RVN value under the P2AH identity
+                            hashBytes = AssetAuthIndexHash(out.scriptPubKey);
+                            addressIndex.push_back(std::make_pair(
+                                    CAddressIndexKey(3, hashBytes, pindex->nHeight, i, txhash, k, false), out.nValue));
+                            addressUnspentIndex.push_back(std::make_pair(
+                                    CAddressUnspentKey(3, hashBytes, txhash, k),
+                                    CAddressUnspentValue(out.nValue, out.scriptPubKey, pindex->nHeight)));
                         }
                     } else {
                         continue;
@@ -2724,7 +3612,29 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         std::pair<std::string, CBlockAssetUndo>* undoAssetData = &undoPair;
         /** RVN END */
 
-        UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight, block.GetHash(), assetsCache, undoAssetData);
+        if (authLayer &&
+            !UpdateAuthChain(tx, view, *authLayer, anchorLayer.get(), pqAssetActivationHeight, pindex->nHeight,
+                             assetContext.fAssetAuthDeployed, state)) {
+            state.SetFailedTransaction(txhash);
+            return false;
+        }
+
+        if (anchorLayer &&
+            !UpdateAnchorBind(tx, view, *anchorLayer, pqAssetActivationHeight, pindex->nHeight,
+                              assetContext.fAssetAuthDeployed, state)) {
+            state.SetFailedTransaction(txhash);
+            return false;
+        }
+
+        UpdateCoins(tx, view, i == 0 ? undoDummy : blockundo.vtxundo.back(), pindex->nHeight, block.GetHash(), assetsCache, undoAssetData, &assetContext);
+
+        if (fMineableCtx) {
+            std::string strMineableReason;
+            if (!ApplyMineableTxEffects(tx, pindex->nHeight, block.GetHash(), assetsCache, mineableLayer, strMineableReason)) {
+                return state.DoS(100, error("%s: failed to apply mineable effects of %s", __func__, txhash.ToString()),
+                                 REJECT_INVALID, strMineableReason);
+            }
+        }
 
         /** RVN START */
         if (!undoAssetData->first.empty()) {
@@ -2735,14 +3645,19 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         vPos.push_back(std::make_pair(tx.GetHash(), pos));
         pos.nTxOffset += ::GetSerializeSize(tx, SER_DISK, CLIENT_VERSION);
     }
+    if (contextualBlockWeight > activeBlockWeightLimit) {
+        return state.DoS(100, false, REJECT_INVALID, "bad-blk-weight", false,
+                         strprintf("%s : UTXO-bound block weight %d exceeds %u", __func__, contextualBlockWeight, activeBlockWeightLimit));
+    }
+
     int64_t nTime3 = GetTimeMicros(); nTimeConnect += nTime3 - nTime2;
     LogPrint(BCLog::BENCH, "      - Connect %u transactions: %.2fms (%.3fms/tx, %.3fms/txin) [%.2fs (%.2fms/blk)]\n", (unsigned)block.vtx.size(), MILLI * (nTime3 - nTime2), MILLI * (nTime3 - nTime2) / block.vtx.size(), nInputs <= 1 ? 0 : MILLI * (nTime3 - nTime2) / (nInputs-1), nTimeConnect * MICRO, nTimeConnect * MILLI / nBlocksTotal);
 
     CAmount blockReward = nFees + GetBlockSubsidy(pindex->nHeight, chainparams.GetConsensus());
-    if (block.vtx[0]->GetValueOut(AreEnforcedValuesDeployed()) > blockReward)
+    if (block.vtx[0]->GetValueOut(assetContext.fEnforcedValuesDeployed) > blockReward)
         return state.DoS(100,
                          error("ConnectBlock(): coinbase pays too much (actual=%d vs limit=%d)",
-                               block.vtx[0]->GetValueOut(AreEnforcedValuesDeployed()), blockReward),
+                               block.vtx[0]->GetValueOut(assetContext.fEnforcedValuesDeployed), blockReward),
                                REJECT_INVALID, "bad-cb-amount");
 
     if (!control.Wait())
@@ -2752,6 +3667,19 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
 
     if (fJustCheck)
         return true;
+
+    /** RVN START */
+    if (fMineableCtx && !CommitMineableBlockLayer(mineableLayer, pindex->GetBlockHash()))
+        return AbortNode(state, "Failed to commit mineable schedules");
+    if (anchorLayer && !CommitAnchorBindLayer(*anchorLayer, pindex->GetBlockHash()))
+        return AbortNode(state, "Failed to commit PQ anchor bind state");
+    if (panchorbindcache && !anchorBase)
+        panchorbindcache->SetBestBlock(pindex->GetBlockHash());
+    if (authLayer && !CommitAuthChainLayer(*authLayer, pindex->GetBlockHash()))
+        return AbortNode(state, "Failed to commit the authorization chain index");
+    if (pauthchaincache && !authBase)
+        pauthchaincache->SetBestBlock(pindex->GetBlockHash());
+    /** RVN END */
 
     // Write undo information to disk
     if (pindex->GetUndoPos().IsNull() || !pindex->IsValid(BLOCK_VALID_SCRIPTS))
@@ -2816,7 +3744,7 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
             return AbortNode(state, "Failed to write blockhash index");
     }
 
-    if (AreMessagesDeployed() && fMessaging && setMessages.size()) {
+    if (assetContext.fMessagesDeployed && fMessaging && setMessages.size()) {
         LOCK(cs_messaging);
         for (auto message : setMessages) {
             int nHeight = 0;
@@ -2833,19 +3761,18 @@ static bool ConnectBlock(const CBlock& block, CValidationState& state, CBlockInd
         }
     }
 #ifdef ENABLE_WALLET
-    if (AreRestrictedAssetsDeployed() && myNullAssetData.size() && pmyrestricteddb) {
-        for (auto item : myNullAssetData) {
-            if (IsAssetNameAQualifier(item.second.asset_name)) {
-                // TODO we can add block height to this data also, and use it to pull more info on when this was tagged/untagged
-                pmyrestricteddb->WriteTaggedAddress(item.first, item.second.asset_name, item.second.flag ? true : false, block.nTime);
-            } else if (IsAssetNameAnRestricted(item.second.asset_name)) {
-                pmyrestricteddb->WriteRestrictedAddress(item.first, item.second.asset_name, item.second.flag ? true : false, block.nTime);
+    if (!ignoreAddressIndex && pmyrestricteddb) {
+        if (!pmyrestricteddb->WriteRestrictedBlock(myNullAssetData, block.nTime,
+                                                   pindex->GetBlockHash()))
+            return AbortNode(state, "Failed to write restricted address index");
+        if (assetContext.fRestrictedAssetsDeployed) {
+            for (auto& item : myNullAssetData) {
+                for (CWalletRef wallet : vpwallets) {
+                    if (GetRestrictedAddressOwnership(*wallet, item.first) & ISMINE_ALL)
+                        wallet->UpdateMyRestrictedAssets(item.first, item.second.asset_name,
+                                                         item.second.flag, block.nTime);
+                }
             }
-
-
-            if (vpwallets.size())
-                vpwallets[0]->UpdateMyRestrictedAssets(item.first, item.second.asset_name, item.second.flag, block.nTime);
-
         }
     }
 #endif
@@ -2914,13 +3841,11 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
         int64_t assetDynamicSize = 0;
         int64_t assetDirtyCacheSize = 0;
         size_t assetMapAmountSize = 0;
-        if (AreAssetsDeployed()) {
-            auto currentActiveAssetCache = GetCurrentAssetCache();
-            if (currentActiveAssetCache) {
-                assetDynamicSize = currentActiveAssetCache->DynamicMemoryUsage();
-                assetDirtyCacheSize = currentActiveAssetCache->GetCacheSizeV2();
-                assetMapAmountSize = currentActiveAssetCache->mapAssetsAddressAmount.size();
-            }
+        auto currentActiveAssetCache = GetCurrentAssetCache();
+        if (currentActiveAssetCache) {
+            assetDynamicSize = currentActiveAssetCache->DynamicMemoryUsage();
+            assetDirtyCacheSize = currentActiveAssetCache->GetCacheSizeV2();
+            assetMapAmountSize = currentActiveAssetCache->mapAssetsAddressAmount.size();
         }
 
         int messageCacheSize = 0;
@@ -2995,16 +3920,33 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
             if (!pcoinsTip->Flush())
                 return AbortNode(state, "Failed to write to coin database");
 
-            /** RVN START */
-            // Flush the assetstate
-            if (AreAssetsDeployed()) {
-                // Flush the assetstate
-                auto currentActiveAssetCache = GetCurrentAssetCache();
-                if (currentActiveAssetCache) {
-                    if (!currentActiveAssetCache->DumpCacheToDatabase())
-                        return AbortNode(state, "Failed to write to asset database");
-                }
+            // Regtest fault injection for the coins/asset database commit gap.
+            if (chainparams.NetworkIDString() == "regtest" &&
+                gArgs.GetArg("-dbcrashaftercoinsflushheight", -1) == chainActive.Height()) {
+                LogPrintf("Simulating a crash after the coins flush. Goodbye.\n");
+                std::_Exit(0);
             }
+
+            // The dump is not one batch. A crash after this marker and before
+            // WriteAssetDumpTip leaves a torn asset database, which startup
+            // must not treat as the previous certified tip.
+            if (passetsdb && !passetsdb->MarkAssetDumpOpen())
+                return AbortNode(state, "Failed to mark the asset database dump");
+
+            /** RVN START */
+            // A reorg can leave asset removals dirty even when its new tip is
+            // before asset activation. Persist them before certifying coins.
+            auto currentActiveAssetCache = GetCurrentAssetCache();
+            if (currentActiveAssetCache && !currentActiveAssetCache->DumpCacheToDatabase())
+                return AbortNode(state, "Failed to write to asset database");
+
+            // Mineable schedules and their undo records follow the asset state.
+            if (pmineablecache && !pmineablecache->Flush())
+                return AbortNode(state, "Failed to write to mineable asset database");
+            if (panchorbindcache && !panchorbindcache->Flush())
+                return AbortNode(state, "Failed to write the PQ anchor bind database");
+            if (pauthchaincache && !pauthchaincache->Flush())
+                return AbortNode(state, "Failed to write the authorization chain index");
 
             // Write the reissue mempool data to database
             if (passetsdb)
@@ -3023,6 +3965,15 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
                         return AbortNode(state, "Failed to Flush the message channel database");
                 }
             }
+
+            if (passetsdb && !passetsdb->Sync())
+                return AbortNode(state, "Failed to sync asset database");
+            if (prestricteddb && !prestricteddb->Sync())
+                return AbortNode(state, "Failed to sync restricted asset database");
+            if (passetsdb && pcoinsdbview && !passetsdb->WriteAssetDumpTip(pcoinsdbview->GetBestBlock()))
+                return AbortNode(state, "Failed to record the asset database tip");
+            if (pcoinsdbview && !pcoinsdbview->ClearAssetCommitPending(pcoinsdbview->GetBestBlock()))
+                return AbortNode(state, "Failed to certify asset database state");
             /** RVN END */
 
             nLastFlush = nNow;
@@ -3039,10 +3990,10 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
     return true;
 }
 
-void FlushStateToDisk() {
+bool FlushStateToDisk() {
     CValidationState state;
     const CChainParams& chainparams = GetParams();
-    FlushStateToDisk(chainparams, state, FLUSH_STATE_ALWAYS);
+    return FlushStateToDisk(chainparams, state, FLUSH_STATE_ALWAYS);
 }
 
 void PruneAndFlush() {
@@ -3137,20 +4088,68 @@ bool static DisconnectTip(CValidationState& state, const CChainParams& chainpara
     CBlock& block = *pblock;
     if (!ReadBlockFromDisk(block, pindexDelete, chainparams.GetConsensus()))
         return error("DisconnectTip() : Failed to read block");
+#ifdef ENABLE_WALLET
+    std::vector<std::tuple<std::string, std::string, int, uint32_t>> restoredRestrictedEvents;
+    bool reloadRestrictedViews = false;
+    if (pmyrestricteddb) {
+        char indexState = 0;
+        uint256 indexedTip;
+        if (pmyrestricteddb->ReadRestrictedIndexState(indexState) && indexState == 'C' &&
+            pmyrestricteddb->ReadRestrictedIndexTip(indexedTip) &&
+            indexedTip == pindexDelete->GetBlockHash()) {
+            std::vector<std::pair<std::string, CNullAssetTxData>> events;
+            if (GetTxAssetDeploymentContextLocked(pindexDelete->pprev, chainparams.GetConsensus()).fRestrictedAssetsDeployed)
+                CollectRestrictedEvents(block, events);
+            const uint256 previousHash = pindexDelete->pprev ? pindexDelete->pprev->GetBlockHash() : uint256();
+            if (!pmyrestricteddb->UndoRestrictedBlock(events, indexedTip, previousHash,
+                                                      restoredRestrictedEvents)) {
+                indexState = 'N';
+                reloadRestrictedViews = true;
+            }
+        } else {
+            reloadRestrictedViews = true;
+            if (indexState != 'P')
+                indexState = 'N';
+        }
+        if (indexState == 'N') {
+            restoredRestrictedEvents.clear();
+            if (!pmyrestricteddb->WriteRestrictedIndexState('N'))
+                return AbortNode(state, "Failed to invalidate restricted address index");
+        }
+    }
+#endif
     // Apply the block atomically to the chain state.
     int64_t nStart = GetTimeMicros();
     {
         CCoinsViewCache view(pcoinsTip);
         CAssetsCache assetCache;
+        CMineableAssetsCache mineableCache(pmineablecache);
+        std::unique_ptr<CAnchorBindCache> anchorCache(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+        std::unique_ptr<CAuthChainCache> authCache(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
 
         assert(view.GetBestBlock() == pindexDelete->GetBlockHash());
-        if (DisconnectBlock(block, pindexDelete, view, &assetCache) != DISCONNECT_OK)
+        if (DisconnectBlock(block, pindexDelete, view, &assetCache, false, true, pmineablecache ? &mineableCache : nullptr, anchorCache.get(), authCache.get()) != DISCONNECT_OK)
             return error("DisconnectTip(): DisconnectBlock %s failed", pindexDelete->GetBlockHash().ToString());
         bool flushed = view.Flush();
         assert(flushed);
 
         bool assetsFlushed = assetCache.Flush();
         assert(assetsFlushed);
+
+        bool mineableFlushed = !pmineablecache || mineableCache.Flush();
+        assert(mineableFlushed);
+        if (anchorCache) {
+            const uint256 previous = pindexDelete->pprev ? pindexDelete->pprev->GetBlockHash() : uint256();
+            anchorCache->SetBestBlock(previous);
+            bool anchorFlushed = anchorCache->Flush();
+            assert(anchorFlushed);
+        }
+        if (authCache) {
+            const uint256 previous = pindexDelete->pprev ? pindexDelete->pprev->GetBlockHash() : uint256();
+            authCache->SetBestBlock(previous);
+            bool authFlushed = authCache->Flush();
+            assert(authFlushed);
+        }
     }
     LogPrint(BCLog::BENCH, "- Disconnect block: %.2fms\n", (GetTimeMicros() - nStart) * MILLI);
     // Write the chain state to disk, if necessary.
@@ -3172,6 +4171,25 @@ bool static DisconnectTip(CValidationState& state, const CChainParams& chainpara
 
     // Update chainActive and related variables.
     UpdateTip(pindexDelete->pprev, chainparams);
+#ifdef ENABLE_WALLET
+    if (reloadRestrictedViews) {
+        std::string address;
+        std::string assetName;
+        for (CWalletRef wallet : vpwallets) {
+            wallet->UpdateMyRestrictedAssets(address, assetName, RESTRICTED_ASSET_VIEW_RELOAD, 0);
+        }
+    } else {
+        for (const auto& event : restoredRestrictedEvents) {
+            std::string address = std::get<0>(event);
+            std::string assetName = std::get<1>(event);
+            for (CWalletRef wallet : vpwallets) {
+                if (GetRestrictedAddressOwnership(*wallet, address) & ISMINE_ALL)
+                    wallet->UpdateMyRestrictedAssets(address, assetName,
+                                                     std::get<2>(event), std::get<3>(event));
+            }
+        }
+    }
+#endif
     // Let wallets know transactions went from 1-confirmed to
     // 0-confirmed or conflicted:
     GetMainSignals().BlockDisconnected(pblock);
@@ -3251,6 +4269,34 @@ public:
     }
 };
 
+
+/** A block can invalidate a mineable extension still in the mempool, by filling the schedule
+ *  to its maximum or by reorganizing it away. Remove those, so that the next block template
+ *  can't fail on one. */
+static void RemoveStaleMineableExtensions()
+{
+    AssertLockHeld(cs_main);
+    if (!pmineablecache)
+        return;
+    std::vector<CTransactionRef> stale;
+    {
+        LOCK(mempool.cs);
+        for (const CTxMemPoolEntry& entry : mempool.mapTx) {
+            const CTransaction& tx = entry.GetTx();
+            bool fExtension = false;
+            for (const CTxOut& out : tx.vout)
+                fExtension = fExtension || IsScriptReissueMineableAsset(out.scriptPubKey);
+            std::string strError;
+            if (fExtension && !ContextualCheckReissueMineableTx(tx, *pmineablecache, strError)) {
+                LogPrint(BCLog::MEMPOOL, "%s: removing %s: %s\n", __func__, tx.GetHash().ToString(), strError);
+                stale.push_back(entry.GetSharedTx());
+            }
+        }
+    }
+    for (const CTransactionRef& tx : stale)
+        mempool.removeRecursive(*tx, MemPoolRemovalReason::CONFLICT);
+}
+
 /**
  * Connect a new block to chainActive. pblock is either nullptr or a pointer to a CBlock
  * corresponding to pindexNew, to bypass loading it again from disk.
@@ -3296,7 +4342,9 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
 
         int64_t nTimeConnectStart = GetTimeMicros();
 
-        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, chainparams, &assetCache);
+        CMineableAssetsCache mineableCache(pmineablecache);
+        bool rv = ConnectBlock(blockConnecting, state, pindexNew, view, chainparams, &assetCache, false, false,
+                               pmineablecache ? &mineableCache : nullptr);
         GetMainSignals().BlockChecked(blockConnecting, state);
         if (!rv) {
             if (state.IsInvalid())
@@ -3335,6 +4383,8 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
         nTimeAssetsFlush = GetTimeMicros();
         bool assetFlushed = assetCache.Flush();
         assert(assetFlushed);
+        bool mineableFlushed = !pmineablecache || mineableCache.Flush();
+        assert(mineableFlushed);
         int64_t nTimeAssetFlushFinished = GetTimeMicros(); nTimeAssetFlush += nTimeAssetFlushFinished - nTimeAssetsFlush;
         LogPrint(BCLog::BENCH, "  - Flush Assets: %.2fms [%.2fs (%.2fms/blk)]\n", (nTimeAssetFlushFinished - nTimeAssetsFlush) * MILLI, nTimeAssetFlush * MICRO, nTimeAssetFlush * MILLI / nBlocksTotal);
         /** RVN END */
@@ -3346,10 +4396,42 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     int64_t nTime5 = GetTimeMicros(); nTimeChainState += nTime5 - nTime4;
     LogPrint(BCLog::BENCH, "  - Writing chainstate: %.2fms [%.2fs (%.2fms/blk)]\n", (nTime5 - nTime4) * MILLI, nTimeChainState * MICRO, nTimeChainState * MILLI / nBlocksTotal);
     // Remove conflicting transactions from the mempool.;
-    mempool.removeForBlock(blockConnecting.vtx, pindexNew->nHeight, assetDataFromBlock);
+    // The mempool is revalidated for the block *after* pindexNew.  Resolve the
+    // deployment against pindexNew itself even though chainActive is updated
+    // a few lines below.
+    const bool transferOverflowWasActive =
+        IsTransferOverflowCheckActiveLocked(pindexNew->pprev, chainparams.GetConsensus());
+    const bool transferOverflowActive =
+        IsTransferOverflowCheckActiveLocked(pindexNew, chainparams.GetConsensus());
+    const int pqAssetActivationHeightBefore =
+        GetPQAssetActivationHeightLocked(pindexNew->pprev, chainparams.GetConsensus());
+    const int pqAssetActivationHeightAfter =
+        GetPQAssetActivationHeightLocked(pindexNew, chainparams.GetConsensus());
+    mempool.removeForBlock(blockConnecting.vtx, pindexNew->nHeight, assetDataFromBlock,
+                           transferOverflowActive,
+                           transferOverflowActive && !transferOverflowWasActive);
     disconnectpool.removeForBlock(blockConnecting.vtx);
     // Update chainActive & related variables.
     UpdateTip(pindexNew, chainparams);
+    RemoveStaleMineableExtensions();
+    // Revalidate against the new tip before a miner can select old-policy
+    // transactions. Staged removal also releases asset reissue reservations.
+    if (pqAssetActivationHeightBefore < 0 && pqAssetActivationHeightAfter >= 0) {
+        const TxAssetDeploymentContext assetContext =
+            GetTxAssetDeploymentContextLocked(pindexNew, chainparams.GetConsensus());
+        mempool.removeForReorg(pcoinsTip, pindexNew->nHeight + 1,
+                               STANDARD_LOCKTIME_VERIFY_FLAGS,
+                               IsPQHybridActiveLocked(pindexNew, chainparams.GetConsensus()),
+                               assetContext, pqAssetActivationHeightAfter);
+    }
+    {
+        const TxAssetDeploymentContext assetContext =
+            GetTxAssetDeploymentContextLocked(pindexNew, chainparams.GetConsensus());
+        if (assetContext.fAssetAuthDeployed && pqAssetActivationHeightAfter >= 0) {
+            mempool.removeForAnchorBind(pcoinsTip, pqAssetActivationHeightAfter);
+            mempool.removeForAuthChain(pcoinsTip, pqAssetActivationHeightAfter);
+        }
+    }
 
     int64_t nTime6 = GetTimeMicros(); nTimePostConnect += nTime6 - nTime5; nTimeTotal += nTime6 - nTime1;
     LogPrint(BCLog::BENCH, "  - Connect postprocess: %.2fms [%.2fs (%.2fms/blk)]\n", (nTime6 - nTime5) * MILLI, nTimePostConnect * MICRO, nTimePostConnect * MILLI / nBlocksTotal);
@@ -3380,9 +4462,7 @@ bool static ConnectTip(CValidationState& state, const CChainParams& chainparams,
     }
 
 #ifdef ENABLE_WALLET
-    if (vpwallets.size()) {
-        CheckRewardDistributions(vpwallets[0]);
-    }
+    CheckRewardDistributions();
 #endif
     /** RVN END */
 
@@ -3793,6 +4873,8 @@ static CBlockIndex* AddToBlockIndex(const CBlockHeader& block)
     {
         pindexNew->pprev = (*miPrev).second;
         pindexNew->nHeight = pindexNew->pprev->nHeight + 1;
+        if (block.nTime >= nKAWPOWActivationTime && block.nHeight != static_cast<uint32_t>(pindexNew->nHeight))
+            pindexNew->nStatus |= BLOCK_HAVE_DECLARED_HEIGHT;
         pindexNew->BuildSkip();
     }
     pindexNew->nTimeMax = (pindexNew->pprev ? std::max(pindexNew->pprev->nTimeMax, pindexNew->nTime) : pindexNew->nTime);
@@ -3943,30 +5025,141 @@ static bool FindUndoPos(CValidationState &state, int nFile, CDiskBlockPos &pos, 
     return true;
 }
 
-static bool CheckBlockHeader(const CBlockHeader& block, CValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
-{
-    // If we are checking a KAWPOW block below a know checkpoint height. We can validate the proof of work using the mix_hash
-    if (fCheckPOW && block.nTime >= nKAWPOWActivationTime) {
-        CBlockIndex* pcheckpoint = Checkpoints::GetLastCheckpoint(GetParams().Checkpoints());
-        if (fCheckPOW && pcheckpoint && block.nHeight <= (uint32_t)pcheckpoint->nHeight) {
-           if (!CheckProofOfWork(block.GetHash(), block.nBits, consensusParams)) {
-               return state.DoS(50, false, REJECT_INVALID, "high-hash", false, "proof of work failed with mix_hash only check");
-           }
+namespace {
+enum class KAWPOWProofResult { VALID, HIGH_HASH, INVALID_MIX };
 
-           return true;
+/**
+ * Bounded record of completed full KAWPOW proof checks. The key is the final
+ * hash calculated from the claimed mix, which commits to every header field,
+ * the nonce and that mix, so a stored result is exact. Replaying a checked
+ * header then needs no epoch context or ProgPoW run. Local resource errors
+ * are never stored, and contextual checks still run on every call.
+ */
+class KAWPOWProofCache
+{
+public:
+    static constexpr size_t MAX_ENTRIES = 4096;
+
+    bool Lookup(const uint256& hash, KAWPOWProofResult& result)
+    {
+        LOCK(cs);
+        const auto it = results.find(hash);
+        if (it == results.end())
+            return false;
+        result = it->second;
+        return true;
+    }
+
+    void Insert(const uint256& hash, KAWPOWProofResult result)
+    {
+        LOCK(cs);
+        if (!results.emplace(hash, result).second)
+            return;
+        order.push_back(hash);
+        if (order.size() > MAX_ENTRIES) {
+            results.erase(order.front());
+            order.pop_front();
         }
     }
+
+private:
+    CCriticalSection cs;
+    std::map<uint256, KAWPOWProofResult> results;
+    std::deque<uint256> order;
+};
+
+KAWPOWProofCache g_kawpow_proof_cache;
+
+bool CheckKAWPOWProofResult(KAWPOWProofResult result, CValidationState& state)
+{
+    if (result == KAWPOWProofResult::HIGH_HASH)
+        return state.DoS(50, false, REJECT_INVALID, "high-hash", false, "proof of work failed");
+    if (result == KAWPOWProofResult::INVALID_MIX)
+        return state.DoS(50, false, REJECT_INVALID, "invalid-mix-hash", false, "mix_hash validity failed");
+    return true;
+}
+} // namespace
+
+static bool CheckBlockHeader(const CBlockHeader& block, CValidationState& state, const Consensus::Params& consensusParams, bool fCheckPOW = true)
+{
+    const bool checkKAWPOW = fCheckPOW && block.nTime >= nKAWPOWActivationTime;
+    uint256 hash;
+    bool checkpointAncestor = false;
+    if (checkKAWPOW) {
+        hash = block.GetHash();
+        int actualHeight = -1;
+        {
+            LOCK(cs_main);
+            const auto parent = mapBlockIndex.find(block.hashPrevBlock);
+            if (parent != mapBlockIndex.end())
+                actualHeight = parent->second->nHeight + 1;
+            if (fCheckpointsEnabled) {
+                const CBlockIndex* checkpoint = Checkpoints::GetLastCheckpoint(GetParams().Checkpoints());
+                if (checkpoint) {
+                    // ContextualCheckBlockHeader rejects these forks too. Do
+                    // the cheap check before an invalid header creates a DAG.
+                    if (actualHeight >= 0 && actualHeight < checkpoint->nHeight) {
+                        const CBlockIndex* ancestor = checkpoint->GetAncestor(actualHeight);
+                        if (!ancestor || ancestor->GetBlockHash() != hash)
+                            return state.DoS(100, false, REJECT_CHECKPOINT, "bad-fork-prior-to-checkpoint");
+                    }
+                    const auto indexed = mapBlockIndex.find(hash);
+                    if (indexed != mapBlockIndex.end()) {
+                        const CBlockIndex* candidate = indexed->second;
+                        checkpointAncestor = candidate->nHeight <= checkpoint->nHeight &&
+                            checkpoint->GetAncestor(candidate->nHeight) == candidate;
+                    }
+                }
+            }
+        }
+        // The existing 4.8.0 height rule can be checked before creating a
+        // KAWPOW epoch context for an attacker-controlled declared height.
+        if (actualHeight >= consensusParams.nHeightHeaderCheckActivation &&
+            block.nHeight != static_cast<uint32_t>(actualHeight)) {
+            return state.DoS(100, false, REJECT_INVALID, "bad-blk-height");
+        }
+        // A valid full KAWPOW proof has the same final hash when computed
+        // from its claimed mix. Reject an over-target claim before creating
+        // an epoch context, but still verify full work for other headers.
+        if (!CheckProofOfWork(hash, block.nBits, consensusParams)) {
+            return state.DoS(50, false, REJECT_INVALID, "high-hash", false,
+                             "proof of work failed with claimed mix hash");
+        }
+    }
+
+    // Only an indexed ancestor of an enabled checkpoint may use the
+    // mix_hash-only shortcut. Merely claiming an older height is insufficient:
+    // a fork or a header saved by an older node must prove full KAWPOW work.
+    if (checkpointAncestor) {
+        return true;
+    }
+
+    KAWPOWProofResult cached;
+    if (checkKAWPOW && g_kawpow_proof_cache.Lookup(hash, cached))
+        return CheckKAWPOWProofResult(cached, state);
 
     uint256 mix_hash;
     // Check proof of work matches claimed amount
-    if (fCheckPOW && !CheckProofOfWork(block.GetHashFull(mix_hash), block.nBits, consensusParams)) {
-        return state.DoS(50, false, REJECT_INVALID, "high-hash", false, "proof of work failed");
+    if (fCheckPOW) {
+        uint256 fullHash;
+        try {
+            fullHash = block.GetHashFull(mix_hash);
+        } catch (const KAWPOWResourceError& e) {
+            return state.Error(e.what());
+        }
+        if (!CheckProofOfWork(fullHash, block.nBits, consensusParams)) {
+            if (checkKAWPOW)
+                g_kawpow_proof_cache.Insert(hash, KAWPOWProofResult::HIGH_HASH);
+            return state.DoS(50, false, REJECT_INVALID, "high-hash", false, "proof of work failed");
+        }
     }
 
-    if (fCheckPOW && block.nTime >= nKAWPOWActivationTime) {
-        if (mix_hash != block.mix_hash) {
-            return state.DoS(50, false, REJECT_INVALID, "invalid-mix-hash", false, "mix_hash validity failed");
-        }
+    if (checkKAWPOW) {
+        const KAWPOWProofResult result = mix_hash == block.mix_hash
+                                             ? KAWPOWProofResult::VALID
+                                             : KAWPOWProofResult::INVALID_MIX;
+        g_kawpow_proof_cache.Insert(hash, result);
+        return CheckKAWPOWProofResult(result, state);
     }
 
     return true;
@@ -4029,7 +5222,7 @@ bool CheckBlock(const CBlock& block, CValidationState& state, const Consensus::P
             fCheckBlock = CHECK_BLOCK_TRANSACTION_FALSE;
         }
 
-        if (!CheckTransaction(*tx, state, fCheckDuplicates, fCheckMempool, fCheckBlock)) {
+        if (!CheckTransaction(*tx, state, fCheckDuplicates, fCheckMempool, fCheckBlock, nullptr, true)) {
             state.SetFailedTransaction(tx->GetHash());
             return state.Invalid(false, state.GetRejectCode(), state.GetRejectReason(),
                                  strprintf("Transaction check failed (tx hash %s) %s %s", tx->GetHash().ToString(),
@@ -4145,9 +5338,9 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationSta
 
     // The height declared inside the KAWPOW header feeds the PoW hash, the DAG epoch
     // and the ProgPoW period. It must match the actual height of the block.
-    if (nHeight >= consensusParams.nHeightHeaderCheckActivation &&
-        block.nTime >= nKAWPOWActivationTime &&
-        block.nHeight != (uint32_t)nHeight) {
+    if (!IsKAWPOWHeaderHeightValid(block, nHeight,
+                                   consensusParams.nHeightHeaderCheckActivation,
+                                   nKAWPOWActivationTime)) {
         return state.DoS(100,
                          error("%s: declared header height %u does not match chain height %d",
                                __func__, block.nHeight, nHeight),
@@ -4188,8 +5381,10 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationSta
     //         return state.Invalid(false, REJECT_OBSOLETE, strprintf("bad-version(0x%08x)", block.nVersion),
     //                              strprintf("rejected nVersion=0x%08x block", block.nVersion));
 
-    // Reject outdated version blocks once assets are active.
-    if (AreAssetsDeployed() && block.nVersion < VERSIONBITS_TOP_BITS_ASSETS)
+    // Reject outdated versions according to this candidate's parent, not
+    // the active tip, which may be on a different branch.
+    const ThresholdState assetsState = VersionBitsState(pindexPrev, consensusParams, Consensus::DEPLOYMENT_ASSETS, versionbitscache);
+    if (assetsState == THRESHOLD_ACTIVE && block.nVersion < VERSIONBITS_TOP_BITS_ASSETS)
         return state.Invalid(false, REJECT_OBSOLETE, strprintf("bad-version(0x%08x)", block.nVersion), strprintf("rejected nVersion=0x%08x block", block.nVersion));
 
     return true;
@@ -4198,6 +5393,21 @@ static bool ContextualCheckBlockHeader(const CBlockHeader& block, CValidationSta
 static bool ContextualCheckBlock(const CBlock& block, CValidationState& state, const Consensus::Params& consensusParams, const CBlockIndex* pindexPrev, CAssetsCache* assetCache)
 {
     const int nHeight = pindexPrev == nullptr ? 0 : pindexPrev->nHeight + 1;
+
+    // RIP-25: reorg/reindex-safe phased resource rules.  Before activation
+    // retain RIP-2 8 MWU.  At activation use 12 MWU + approved 8x PQ witness
+    // discount; after one nominal year of blocks use 16 MWU.
+    const bool pqActive = IsPQWitnessDiscountActive(pindexPrev, consensusParams);
+    const unsigned int activeWeightLimit = GetMaxBlockWeightForPrevLocked(pindexPrev, consensusParams);
+    const unsigned int activeSerializedLimit = GetMaxBlockSerializedSizeForPrevLocked(pindexPrev, consensusParams);
+    // After activation this is an optimistic lower bound: stack shape can be
+    // checked here, but the discounted input must also spend a real witness-v2
+    // prevout. ConnectBlock performs that UTXO-bound check before acceptance.
+    const int64_t preliminaryWeight = pqActive ? GetBlockWeightRIP25(block) : GetBlockWeight(block);
+    if (preliminaryWeight > activeWeightLimit)
+        return state.DoS(100, false, REJECT_INVALID, "bad-blk-weight", false, strprintf("%s : preliminary block weight %d exceeds %u", __func__, preliminaryWeight, activeWeightLimit));
+    if (::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION) > activeSerializedLimit)
+        return state.DoS(100, false, REJECT_INVALID, "bad-blk-size", false, strprintf("%s : contextual serialized block size exceeds %u", __func__, activeSerializedLimit));
 
     // Start enforcing BIP113 (Median Time Past) using versionbits logic.
     int nLockTimeFlags = 0;
@@ -4268,8 +5478,23 @@ static bool ContextualCheckBlock(const CBlock& block, CValidationState& state, c
     // large by filling up the coinbase witness, which doesn't change
     // the block hash, so we couldn't mark the block as permanently
     // failed).
-    if (GetBlockWeight(block) > GetMaxBlockWeight()) {
-        return state.DoS(100, false, REJECT_INVALID, "bad-blk-weight", false, strprintf("%s : weight limit failed", __func__));
+    // Absolute structural ceiling. GetBlockWeightRIP25 is deliberately
+    // optimistic (shape-only) here; if even that lower bound exceeds the
+    // phase-2 maximum, the block can never be valid. Exact UTXO-bound
+    // discounting is enforced later in ConnectBlock.
+    if (GetBlockWeightRIP25(block) > GetMaxBlockWeight()) {
+        return state.DoS(100, false, REJECT_INVALID, "bad-blk-weight", false, strprintf("%s : absolute RIP-25 weight ceiling failed", __func__));
+    }
+    if (::GetSerializeSize(block, SER_NETWORK, PROTOCOL_VERSION) > GetMaxBlockSerializedSize()) {
+        return state.DoS(100, false, REJECT_INVALID, "bad-blk-size", false, strprintf("%s : absolute serialized size limit failed", __func__));
+    }
+
+    const TxAssetDeploymentContext assetContext = GetTxAssetDeploymentContextLocked(pindexPrev, consensusParams);
+    for (const auto& tx : block.vtx) {
+        if (!CheckTransaction(*tx, state, true, false, true, &assetContext)) {
+            state.SetFailedTransaction(tx->GetHash());
+            return false;
+        }
     }
 
     return true;
@@ -4294,9 +5519,6 @@ static bool AcceptBlockHeader(const CBlockHeader& block, CValidationState& state
             return true;
         }
 
-        if (!CheckBlockHeader(block, state, chainparams.GetConsensus()))
-            return error("%s: Consensus::CheckBlockHeader: %s, %s", __func__, hash.ToString(), FormatStateMessage(state));
-
         // Get prev block index
         CBlockIndex* pindexPrev = nullptr;
         BlockMap::iterator mi = mapBlockIndex.find(block.hashPrevBlock);
@@ -4305,6 +5527,15 @@ static bool AcceptBlockHeader(const CBlockHeader& block, CValidationState& state
         pindexPrev = (*mi).second;
         if (pindexPrev->nStatus & BLOCK_FAILED_MASK)
             return state.DoS(100, error("%s: prev block invalid", __func__), REJECT_INVALID, "bad-prevblk");
+
+        // Reject an incorrect KAWPOW target before building its epoch context.
+        if (block.nTime >= nKAWPOWActivationTime &&
+            block.nBits != GetNextWorkRequired(pindexPrev, &block, chainparams.GetConsensus()))
+            return state.DoS(100, false, REJECT_INVALID, "bad-diffbits", false, "incorrect proof of work");
+
+        if (!CheckBlockHeader(block, state, chainparams.GetConsensus()))
+            return error("%s: Consensus::CheckBlockHeader: %s, %s", __func__, hash.ToString(), FormatStateMessage(state));
+
         if (!ContextualCheckBlockHeader(block, state, chainparams, pindexPrev, GetAdjustedTime()))
             return error("%s: Consensus::ContextualCheckBlockHeader: %s, %s", __func__, hash.ToString(), FormatStateMessage(state));
 
@@ -4356,7 +5587,7 @@ bool ProcessNewBlockHeaders(const std::vector<CBlockHeader>& headers, CValidatio
 }
 
 /** Store block on disk. If dbp is non-nullptr, the file is known to already reside on disk */
-static bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, CValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex, bool fRequested, const CDiskBlockPos* dbp, bool* fNewBlock, bool fFromLoad = false)
+static bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, CValidationState& state, const CChainParams& chainparams, CBlockIndex** ppindex, bool fRequested, const CDiskBlockPos* dbp, bool* fNewBlock)
 {
     const CBlock& block = *pblock;
 
@@ -4406,17 +5637,11 @@ static bool AcceptBlock(const std::shared_ptr<const CBlock>& pblock, CValidation
     // Dont force the CheckBlock asset duplciates when checking from this state
     if (!CheckBlock(block, state, chainparams.GetConsensus(), true, true) ||
         !ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindex->pprev, currentActiveAssetCache)) {
-        if (fFromLoad && state.GetRejectReason() == "bad-txns-transfer-asset-bad-deserialize") {
-            // keep going, we are only loading blocks from database
-            CValidationState new_state;
-            state = new_state;
-        } else {
-            if (state.IsInvalid() && !state.CorruptionPossible()) {
-                pindex->nStatus |= BLOCK_FAILED_VALID;
-                setDirtyBlockIndex.insert(pindex);
-            }
-            return error("%s: %s", __func__, FormatStateMessage(state));
+        if (state.IsInvalid() && !state.CorruptionPossible()) {
+            pindex->nStatus |= BLOCK_FAILED_VALID;
+            setDirtyBlockIndex.insert(pindex);
         }
+        return error("%s: %s", __func__, FormatStateMessage(state));
     }
 
     // Header is valid/has work, merkle tree and segwit merkle tree are good...RELAY NOW
@@ -4456,9 +5681,24 @@ bool ProcessNewBlock(const CChainParams& chainparams, const std::shared_ptr<cons
         if (fNewBlock) *fNewBlock = false;
         CValidationState state;
 
+        // Reject an orphan or wrong-difficulty KAWPOW block before the full
+        // proof check can create an epoch context for its declared height.
+        bool ret = true;
+        if (pblock->nTime >= nKAWPOWActivationTime) {
+            LOCK(cs_main);
+            const auto prev = mapBlockIndex.find(pblock->hashPrevBlock);
+            if (prev == mapBlockIndex.end())
+                ret = state.DoS(10, false, 0, "prev-blk-not-found");
+            else if (prev->second->nStatus & BLOCK_FAILED_MASK)
+                ret = state.DoS(100, false, REJECT_INVALID, "bad-prevblk");
+            else if (pblock->nBits != GetNextWorkRequired(prev->second, pblock.get(), chainparams.GetConsensus()))
+                ret = state.DoS(100, false, REJECT_INVALID, "bad-diffbits", false, "incorrect proof of work");
+        }
+
         // Ensure that CheckBlock() passes before calling AcceptBlock, as
         // belt-and-suspenders.
-        bool ret = CheckBlock(*pblock, state, chainparams.GetConsensus(), true, true);
+        if (ret)
+            ret = CheckBlock(*pblock, state, chainparams.GetConsensus(), true, true);
 
         LOCK(cs_main);
 
@@ -4502,7 +5742,9 @@ bool TestBlockValidity(CValidationState& state, const CChainParams& chainparams,
         return error("%s: Consensus::CheckBlock: %s", __func__, FormatStateMessage(state));
     if (!ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindexPrev, &assetCache))
         return error("%s: Consensus::ContextualCheckBlock: %s", __func__, FormatStateMessage(state));
-    if (!ConnectBlock(block, state, &indexDummy, viewNew, chainparams, &assetCache, true)) /** RVN START */ /*Add asset to function */ /** RVN END*/
+    CMineableAssetsCache mineableCache(pmineablecache);
+    if (!ConnectBlock(block, state, &indexDummy, viewNew, chainparams, &assetCache, true, false,
+                      pmineablecache ? &mineableCache : nullptr)) /** RVN START */ /*Add asset to function */ /** RVN END*/
         return error("%s: Consensus::ConnectBlock: %s", __func__, FormatStateMessage(state));
     assert(state.IsValid());
 
@@ -4767,6 +6009,23 @@ bool static LoadBlockIndexDB(const CChainParams& chainparams)
     }
 
     // Calculate nChainWork
+    // Earlier releases trusted the mix_hash of any header that claimed a
+    // height no greater than the last indexed checkpoint. Audit saved forks
+    // before they can become candidates or the best header on restart. The
+    // checkpoint's exact ancestors need only the existing cheap target check.
+    const CBlockIndex* checkpoint = Checkpoints::GetLastCheckpoint(chainparams.Checkpoints());
+    const auto& checkpointMap = chainparams.Checkpoints().mapCheckpoints;
+    const int shortcutHeight = checkpointMap.empty() ? -1 : checkpointMap.rbegin()->first;
+    std::vector<const CBlockIndex*> checkpointAncestors;
+    if (fCheckpointsEnabled && checkpoint) {
+        checkpointAncestors.resize(checkpoint->nHeight + 1, nullptr);
+        for (const CBlockIndex* ancestor = checkpoint; ancestor; ancestor = ancestor->pprev) {
+            if (ancestor->nHeight < 0 || ancestor->nHeight >= static_cast<int>(checkpointAncestors.size()))
+                break;
+            checkpointAncestors[ancestor->nHeight] = ancestor;
+        }
+    }
+
     std::vector<std::pair<int, CBlockIndex*> > vSortedByHeight;
     vSortedByHeight.reserve(mapBlockIndex.size());
     for (const std::pair<uint256, CBlockIndex*>& item : mapBlockIndex)
@@ -4797,6 +6056,28 @@ bool static LoadBlockIndexDB(const CChainParams& chainparams)
         if (!(pindex->nStatus & BLOCK_FAILED_MASK) && pindex->pprev && (pindex->pprev->nStatus & BLOCK_FAILED_MASK)) {
             pindex->nStatus |= BLOCK_FAILED_CHILD;
             setDirtyBlockIndex.insert(pindex);
+        }
+        if (!(pindex->nStatus & BLOCK_FAILED_MASK) &&
+            pindex->nTime >= nKAWPOWActivationTime && pindex->nHeight <= shortcutHeight &&
+            (pindex->nHeight < 0 || pindex->nHeight >= static_cast<int>(checkpointAncestors.size()) ||
+             checkpointAncestors[pindex->nHeight] != pindex)) {
+            const CBlockHeader header = pindex->GetBlockHeader();
+            uint256 computedMixHash;
+            uint256 fullHash;
+            try {
+                fullHash = header.GetHashFull(computedMixHash);
+            } catch (const KAWPOWResourceError& e) {
+                return error("LoadBlockIndexDB(): unable to verify saved KAWPOW header at height %d: %s",
+                             pindex->nHeight, e.what());
+            }
+            if (!CheckProofOfWork(fullHash, header.nBits, chainparams.GetConsensus()) ||
+                computedMixHash != header.mix_hash) {
+                pindex->nStatus |= BLOCK_FAILED_VALID;
+                g_failed_blocks.insert(pindex);
+                setDirtyBlockIndex.insert(pindex);
+                LogPrintf("LoadBlockIndexDB(): rejected saved KAWPOW header at height %d: %s\n",
+                          pindex->nHeight, pindex->GetBlockHash().ToString());
+            }
         }
         if (pindex->IsValid(BLOCK_VALID_TRANSACTIONS) && (pindex->nChainTx || pindex->pprev == nullptr))
             setBlockIndexCandidates.insert(pindex);
@@ -4876,7 +6157,8 @@ bool static LoadBlockIndexDB(const CChainParams& chainparams)
 
 bool LoadChainTip(const CChainParams& chainparams)
 {
-    if (chainActive.Tip() && chainActive.Tip()->GetBlockHash() == pcoinsTip->GetBestBlock()) return true;
+    if (chainActive.Tip() && chainActive.Tip()->GetBlockHash() == pcoinsTip->GetBestBlock() &&
+        !(chainActive.Tip()->nStatus & BLOCK_FAILED_MASK)) return true;
 
     if (pcoinsTip->GetBestBlock().IsNull() && mapBlockIndex.size() == 1) {
         // In case we just added the genesis block, connect it now, so
@@ -4890,7 +6172,7 @@ bool LoadChainTip(const CChainParams& chainparams)
 
     // Load pointer to end of best chain
     BlockMap::iterator it = mapBlockIndex.find(pcoinsTip->GetBestBlock());
-    if (it == mapBlockIndex.end())
+    if (it == mapBlockIndex.end() || it->second->nStatus & BLOCK_FAILED_MASK)
         return false;
     chainActive.SetTip(it->second);
 
@@ -4933,6 +6215,11 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
 
     auto currentActiveAssetCache = GetCurrentAssetCache();
     CAssetsCache assetCache(*currentActiveAssetCache);
+    // Throwaway mineable layer: VerifyDB never writes the schedules.
+    CMineableAssetsCache verifyMineable(pmineablecache);
+    std::unique_ptr<CAnchorBindCache> verifyAnchor(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+    std::unique_ptr<CAuthChainCache> verifyAuth(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
+    assetCache.SetVerifyDBHistoricalReplay(true);
     LogPrintf("[0%%]...");
     for (CBlockIndex* pindex = chainActive.Tip(); pindex && pindex->pprev; pindex = pindex->pprev)
     {
@@ -4962,6 +6249,9 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
         if (nCheckLevel >= 1 && !CheckBlock(block, state, chainparams.GetConsensus(), fCheckPoW, fCheckMerkleRoot, fDBCheck)) // fCheckAssetDuplicate set to false, because we don't want to fail because the asset exists in our database, when loading blocks from our asset databse
             return error("%s: *** found bad block at %d, hash=%s (%s)\n", __func__,
                          pindex->nHeight, pindex->GetBlockHash().ToString(), FormatStateMessage(state));
+        if (nCheckLevel >= 1 && !ContextualCheckBlock(block, state, chainparams.GetConsensus(), pindex->pprev, &assetCache))
+            return error("%s: *** found bad contextual block at %d, hash=%s (%s)\n", __func__,
+                         pindex->nHeight, pindex->GetBlockHash().ToString(), FormatStateMessage(state));
         // check level 2: verify undo validity
         if (nCheckLevel >= 2 && pindex) {
             CBlockUndo undo;
@@ -4974,7 +6264,8 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
         // check level 3: check for inconsistencies during memory-only disconnect of tip blocks
         if (nCheckLevel >= 3 && pindex == pindexState && (coins.DynamicMemoryUsage() + pcoinsTip->DynamicMemoryUsage()) <= nCoinCacheUsage) {
             assert(coins.GetBestBlock() == pindex->GetBlockHash());
-            DisconnectResult res = DisconnectBlock(block, pindex, coins, &assetCache, true, false);
+            DisconnectResult res = DisconnectBlock(block, pindex, coins, &assetCache, true, false,
+                                                   pmineablecache ? &verifyMineable : nullptr, verifyAnchor.get(), verifyAuth.get());
             if (res == DISCONNECT_FAILED) {
                 return error("VerifyDB(): *** irrecoverable inconsistency in block data at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
             }
@@ -5002,8 +6293,13 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
             CBlock block;
             if (!ReadBlockFromDisk(block, pindex, chainparams.GetConsensus()))
                 return error("VerifyDB(): *** ReadBlockFromDisk failed at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
-            if (!ConnectBlock(block, state, pindex, coins, chainparams, &assetCache, false, true))
+            CAssetsCache blockAssets;
+            blockAssets.SetVerifyDBPreBlockCache(&assetCache);
+            if (!ConnectBlock(block, state, pindex, coins, chainparams, &blockAssets, false, true,
+                              pmineablecache ? &verifyMineable : nullptr, verifyAnchor.get(), verifyAuth.get()))
                 return error("VerifyDB(): *** found unconnectable block at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
+            if (!blockAssets.Flush())
+                return error("VerifyDB(): *** failed to merge historical asset state at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
         }
     }
 
@@ -5014,23 +6310,232 @@ bool CVerifyDB::VerifyDB(const CChainParams& chainparams, CCoinsView *coinsview,
 }
 
 /** Apply the effects of a block on the utxo cache, ignoring that it may already have been applied. */
-static bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs, const CChainParams& params, CAssetsCache* assetsCache = nullptr)
+static bool RollforwardBlock(const CBlockIndex* pindex, CCoinsViewCache& inputs, const CChainParams& params, CAssetsCache* assetsCache = nullptr,
+                             CMineableAssetsView* mineableView = nullptr, CAnchorBindCache* anchorParent = nullptr,
+                             CAuthChainCache* authParent = nullptr)
 {
     // TODO: merge with ConnectBlock
+    const TxAssetDeploymentContext assetContext = GetTxAssetDeploymentContextLocked(pindex->pprev, params.GetConsensus());
     CBlock block;
     if (!ReadBlockFromDisk(block, pindex, params.GetConsensus())) {
         return error("ReplayBlock(): ReadBlockFromDisk failed at %d, hash=%s", pindex->nHeight, pindex->GetBlockHash().ToString());
     }
 
+    CMineableAssetsCache mineableLayer(mineableView);
+    const bool fMineable = mineableView && assetsCache && assetContext.fMineableAssetsDeployed;
+    if (fMineable && !ProcessMineableMaturityAtHeight(pindex->nHeight, mineableLayer))
+        return error("ReplayBlock(): failed to process mineable maturity at %d", pindex->nHeight);
+
+    const int pqActivation = GetPQAssetActivationHeightLocked(pindex->pprev, params.GetConsensus());
+    std::unique_ptr<CAnchorBindCache> anchorLayer(anchorParent ? new CAnchorBindCache(anchorParent) : nullptr);
+    std::unique_ptr<CAuthChainCache> authLayer(authParent ? new CAuthChainCache(authParent) : nullptr);
     for (const CTransactionRef& tx : block.vtx) {
+        if (authLayer) {
+            CValidationState authState;
+            if (!UpdateAuthChain(*tx, inputs, *authLayer, anchorLayer.get(), pqActivation, pindex->nHeight,
+                                 assetContext.fAssetAuthDeployed, authState))
+                return error("ReplayBlock(): authorization chain failed at %d", pindex->nHeight);
+        }
+        if (anchorLayer) {
+            CValidationState anchorState;
+            if (!UpdateAnchorBind(*tx, inputs, *anchorLayer, pqActivation, pindex->nHeight,
+                                  assetContext.fAssetAuthDeployed, anchorState))
+                return error("ReplayBlock(): PQ anchor bind failed at %d", pindex->nHeight);
+        }
         if (!tx->IsCoinBase()) {
             for (const CTxIn &txin : tx->vin) {
-                inputs.SpendCoin(txin.prevout, nullptr, assetsCache);
+                inputs.SpendCoin(txin.prevout, nullptr, assetsCache, &assetContext);
             }
         }
         // Pass check = true as every addition may be an overwrite.
-        AddCoins(inputs, *tx, pindex->nHeight, pindex->GetBlockHash(), true, assetsCache);
+        std::pair<std::string, CBlockAssetUndo> undoAssetData = std::make_pair("", CBlockAssetUndo());
+        AddCoins(inputs, *tx, pindex->nHeight, pindex->GetBlockHash(), true, assetsCache, &undoAssetData, &assetContext);
+        if (fMineable) {
+            std::string strMineableReason;
+            if (!ApplyMineableTxEffects(*tx, pindex->nHeight, pindex->GetBlockHash(), assetsCache, mineableLayer, strMineableReason))
+                return error("ReplayBlock(): %s at %d", strMineableReason, pindex->nHeight);
+        }
     }
+    if (fMineable && !CommitMineableBlockLayer(mineableLayer, pindex->GetBlockHash()))
+        return error("ReplayBlock(): failed to commit mineable schedules at %d", pindex->nHeight);
+    if (anchorLayer && !CommitAnchorBindLayer(*anchorLayer, pindex->GetBlockHash()))
+        return error("ReplayBlock(): failed to commit PQ anchor bind state at %d", pindex->nHeight);
+    if (authLayer && !CommitAuthChainLayer(*authLayer, pindex->GetBlockHash()))
+        return error("ReplayBlock(): failed to commit the authorization chain index at %d", pindex->nHeight);
+    return true;
+}
+
+static bool RepairInterruptedCoins(const CChainParams& params, CCoinsView* view)
+{
+    std::vector<uint256> hashHeads = view->GetHeadBlocks();
+    if (hashHeads.empty())
+        return true;
+    if (hashHeads.size() != 2 || hashHeads[0].IsNull())
+        return error("RepairInterruptedCoins(): unknown inconsistent state");
+
+    LogPrintf("Repairing an interrupted coins flush\n");
+    CCoinsViewCache cache(view);
+    const CBlockIndex* pindexOld = nullptr;
+    const CBlockIndex* pindexFork = nullptr;
+
+    auto itNew = mapBlockIndex.find(hashHeads[0]);
+    if (itNew == mapBlockIndex.end())
+        return error("RepairInterruptedCoins(): reorganization to unknown block requested");
+    const CBlockIndex* pindexNew = itNew->second;
+
+    if (!hashHeads[1].IsNull()) {
+        auto itOld = mapBlockIndex.find(hashHeads[1]);
+        if (itOld == mapBlockIndex.end())
+            return error("RepairInterruptedCoins(): reorganization from unknown block requested");
+        pindexOld = itOld->second;
+        pindexFork = LastCommonAncestor(pindexOld, pindexNew);
+        if (!pindexFork)
+            return error("RepairInterruptedCoins(): no common ancestor");
+    }
+
+    while (pindexOld != pindexFork) {
+        if (pindexOld->nHeight > 0) {
+            CBlock block;
+            if (!ReadBlockFromDisk(block, pindexOld, params.GetConsensus()))
+                return error("RepairInterruptedCoins(): ReadBlockFromDisk failed at %d", pindexOld->nHeight);
+            // Coins only. Indexes already match the connected chain, and the
+            // asset database is still at the last certified tip.
+            if (DisconnectBlock(block, pindexOld, cache, nullptr, true, false, nullptr) == DISCONNECT_FAILED)
+                return error("RepairInterruptedCoins(): DisconnectBlock failed at %d", pindexOld->nHeight);
+        }
+        pindexOld = pindexOld->pprev;
+    }
+
+    const int nForkHeight = pindexFork ? pindexFork->nHeight : 0;
+    for (int nHeight = nForkHeight + 1; nHeight <= pindexNew->nHeight; ++nHeight) {
+        const CBlockIndex* pindex = pindexNew->GetAncestor(nHeight);
+        if (!pindex || !RollforwardBlock(pindex, cache, params, nullptr, nullptr))
+            return false;
+    }
+
+    cache.SetBestBlock(pindexNew->GetBlockHash());
+    if (!cache.Flush())
+        return error("RepairInterruptedCoins(): failed to flush recovered coins");
+    return true;
+}
+
+bool RecoverUncertifiedChainstate(const CChainParams& params, CCoinsViewDB* coinsdb)
+{
+    if (!coinsdb)
+        return false;
+    struct RecoveryGuard {
+        RecoveryGuard() { SetChainstateRecovery(true); }
+        ~RecoveryGuard() { SetChainstateRecovery(false); }
+    } guard;
+    // A torn asset dump has already overwritten the certified records.
+    // Rolling the coins back would pair them with that torn database.
+    if (passetsdb && passetsdb->IsAssetDumpOpen()) {
+        LogPrintf("Asset database dump was interrupted; chainstate rebuild required\n");
+        return false;
+    }
+
+    LOCK(cs_main);
+    const uint256 validated = coinsdb->GetAssetCommitValidatedTip();
+    uint256 assetTip;
+    const bool haveAssetTip = passetsdb && passetsdb->ReadAssetDumpTip(assetTip);
+    const uint256 best = coinsdb->GetBestBlock();
+    const std::vector<uint256> heads = coinsdb->GetHeadBlocks();
+    const bool interrupted = best.IsNull() && heads.size() == 2 && !heads[0].IsNull();
+    const bool complete = !best.IsNull() && heads.empty();
+    if (!interrupted && !complete)
+        return false;
+
+    // The certified tip is the coins tip of the flush that was interrupted,
+    // or empty when that flush was the first one. Anything else was never
+    // certified and still needs the full rebuild.
+    if (interrupted && !validated.IsNull() && validated != heads[1])
+        return false;
+    if (interrupted && validated.IsNull() && !heads[1].IsNull())
+        return false;
+
+    if (interrupted && !RepairInterruptedCoins(params, coinsdb))
+        return false;
+
+    const uint256 coinsTip = coinsdb->GetBestBlock();
+    if (coinsTip.IsNull())
+        return false;
+
+    // The asset dump committed and the process died before certification.
+    if (haveAssetTip && assetTip == coinsTip) {
+        if (!coinsdb->ClearAssetCommitPending(coinsTip))
+            return false;
+        LogPrintf("Certified the asset database at coins tip %s\n", coinsTip.ToString());
+        return true;
+    }
+    if (haveAssetTip && !validated.IsNull() && assetTip != validated)
+        return false;
+
+    auto coinsIt = mapBlockIndex.find(coinsTip);
+    if (coinsIt == mapBlockIndex.end())
+        return false;
+    const CBlockIndex* pindexCoins = coinsIt->second;
+
+    const CBlockIndex* pindexCertified = nullptr;
+    if (!validated.IsNull()) {
+        auto it = mapBlockIndex.find(validated);
+        if (it == mapBlockIndex.end())
+            return false;
+        pindexCertified = it->second;
+    } else {
+        auto it = mapBlockIndex.find(params.GetConsensus().hashGenesisBlock);
+        if (it == mapBlockIndex.end())
+            return false;
+        pindexCertified = it->second;
+    }
+
+    if (pindexCoins->GetAncestor(pindexCertified->nHeight) != pindexCertified)
+        return false;
+
+    for (const CBlockIndex* pindex = pindexCoins; pindex && pindex != pindexCertified; pindex = pindex->pprev) {
+        if (!(pindex->nStatus & BLOCK_HAVE_DATA) || !(pindex->nStatus & BLOCK_HAVE_UNDO))
+            return false;
+    }
+
+    if (pindexCoins != pindexCertified) {
+        CCoinsViewCache cache(coinsdb);
+        // ConnectBlock already flushed mineable schedules. Undo those blocks
+        // here; asset metadata is still at the certified tip and must not move.
+        CMineableAssetsCache mineableLayer(pmineablecache);
+        CMineableAssetsView* mineableView = pmineablecache ? &mineableLayer : nullptr;
+        std::unique_ptr<CAnchorBindCache> anchorLayer(panchorbindcache ? new CAnchorBindCache(panchorbindcache) : nullptr);
+        std::unique_ptr<CAuthChainCache> authLayer(pauthchaincache ? new CAuthChainCache(pauthchaincache) : nullptr);
+        for (const CBlockIndex* cursor = pindexCoins; cursor != pindexCertified; cursor = cursor->pprev) {
+            CBlock block;
+            if (!ReadBlockFromDisk(block, cursor, params.GetConsensus()))
+                return error("RecoverUncertifiedChainstate(): ReadBlockFromDisk failed at %d", cursor->nHeight);
+            if (DisconnectBlock(block, cursor, cache, nullptr, false, false, mineableView, anchorLayer.get(), authLayer.get()) == DISCONNECT_FAILED)
+                return error("RecoverUncertifiedChainstate(): DisconnectBlock failed at %d", cursor->nHeight);
+        }
+        if (!cache.Flush())
+            return error("RecoverUncertifiedChainstate(): failed to flush coins at the certified tip");
+        if (mineableView && !mineableLayer.Flush())
+            return error("RecoverUncertifiedChainstate(): failed to flush mineable schedules");
+        if (anchorLayer) {
+            anchorLayer->SetBestBlock(pindexCertified->GetBlockHash());
+            if (!anchorLayer->Flush())
+                return error("RecoverUncertifiedChainstate(): failed to flush PQ anchor bind state");
+        }
+        if (authLayer) {
+            authLayer->SetBestBlock(pindexCertified->GetBlockHash());
+            if (!authLayer->Flush())
+                return error("RecoverUncertifiedChainstate(): failed to flush the authorization chain index");
+        }
+    }
+
+    const uint256 certifiedHash = pindexCertified->GetBlockHash();
+    if (coinsdb->GetBestBlock() != certifiedHash)
+        return false;
+    if (passetsdb && !passetsdb->WriteAssetDumpTip(certifiedHash))
+        return false;
+    if (!coinsdb->ClearAssetCommitPending(certifiedHash))
+        return false;
+    LogPrintf("Restored chainstate to certified asset tip %s (height %d)\n",
+              certifiedHash.ToString(), pindexCertified->nHeight);
     return true;
 }
 
@@ -5041,6 +6546,15 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
     CCoinsViewCache cache(view);
     auto currentActiveAssetCache = GetCurrentAssetCache();
     CAssetsCache assetsCache(*currentActiveAssetCache);
+    CMineableAssetsCache mineableCache(pmineablecache);
+    CMineableAssetsView* mineableView = pmineablecache ? &mineableCache : nullptr;
+    // The anchor bind and authorization chain indexes keep their own best
+    // block and are not touched here. Replay re-applies blocks over coins that
+    // may already be spent, which would miscount them; CatchUpAnchorBind and
+    // CatchUpAuthChain bring both indexes to the recovered tip from the block
+    // and undo files instead.
+    std::unique_ptr<CAnchorBindCache> anchorCache;
+    std::unique_ptr<CAuthChainCache> authCache;
 
     std::vector<uint256> hashHeads = view->GetHeadBlocks();
     if (hashHeads.empty()) return true; // We're already in a consistent state.
@@ -5075,7 +6589,7 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
                 return error("RollbackBlock(): ReadBlockFromDisk() failed at %d, hash=%s", pindexOld->nHeight, pindexOld->GetBlockHash().ToString());
             }
             LogPrintf("Rolling back %s (%i)\n", pindexOld->GetBlockHash().ToString(), pindexOld->nHeight);
-            DisconnectResult res = DisconnectBlock(block, pindexOld, cache, &assetsCache);
+            DisconnectResult res = DisconnectBlock(block, pindexOld, cache, &assetsCache, false, true, mineableView, anchorCache.get(), authCache.get());
             if (res == DISCONNECT_FAILED) {
                 return error("RollbackBlock(): DisconnectBlock failed at %d, hash=%s", pindexOld->nHeight, pindexOld->GetBlockHash().ToString());
             }
@@ -5092,13 +6606,179 @@ bool ReplayBlocks(const CChainParams& params, CCoinsView* view)
     for (int nHeight = nForkHeight + 1; nHeight <= pindexNew->nHeight; ++nHeight) {
         const CBlockIndex* pindex = pindexNew->GetAncestor(nHeight);
         LogPrintf("Rolling forward %s (%i)\n", pindex->GetBlockHash().ToString(), nHeight);
-        if (!RollforwardBlock(pindex, cache, params)) return false;
+        if (!RollforwardBlock(pindex, cache, params, &assetsCache, mineableView, anchorCache.get(), authCache.get())) return false;
     }
 
     cache.SetBestBlock(pindexNew->GetBlockHash());
-    cache.Flush();
-    assetsCache.Flush();
+    if (!cache.Flush())
+        return error("ReplayBlocks(): Failed to flush recovered coins");
+    if (!assetsCache.Flush())
+        return error("ReplayBlocks(): Failed to flush recovered assets");
+    if (mineableView && !mineableCache.Flush())
+        return error("ReplayBlocks(): Failed to flush recovered mineable schedules");
+    if (anchorCache) {
+        anchorCache->SetBestBlock(pindexNew->GetBlockHash());
+        if (!anchorCache->Flush())
+            return error("ReplayBlocks(): Failed to flush recovered PQ anchor bind state");
+    }
+    if (authCache) {
+        authCache->SetBestBlock(pindexNew->GetBlockHash());
+        if (!authCache->Flush())
+            return error("ReplayBlocks(): Failed to flush recovered authorization chain index");
+    }
     uiInterface.ShowProgress("", 100, false);
+    return true;
+}
+
+bool CatchUpAnchorBind(const CChainParams& params)
+{
+    if (!panchorbindcache || !panchorbinddb)
+        return true;
+    LOCK(cs_main);
+    if (!chainActive.Tip())
+        return true;
+
+    const uint256 tipHash = chainActive.Tip()->GetBlockHash();
+    uint256 marker;
+    const bool haveMarker = panchorbindcache->BestBlock(marker);
+    if (haveMarker && marker == tipHash)
+        return true;
+
+    const int activation = GetPQAssetActivationHeightLocked(chainActive.Tip(), params.GetConsensus());
+    if (activation < 0) {
+        panchorbindcache->SetBestBlock(tipHash);
+        return panchorbindcache->Flush();
+    }
+
+    const CBlockIndex* applied = nullptr;
+    if (haveMarker) {
+        auto it = mapBlockIndex.find(marker);
+        if (it != mapBlockIndex.end() && chainActive.Contains(it->second))
+            applied = it->second;
+    }
+    if (!applied) {
+        if (!panchorbindcache->Wipe())
+            return error("CatchUpAnchorBind(): failed to reset the anchor bind database");
+        const CBlockIndex* first = chainActive[activation];
+        if (!first)
+            return error("CatchUpAnchorBind(): activation height %d is not on the active chain", activation);
+        applied = first->pprev;
+    }
+
+    int counted = 0;
+    for (const CBlockIndex* cursor = applied ? chainActive.Next(applied) : chainActive.Genesis();
+         cursor; cursor = chainActive.Next(cursor)) {
+        if (cursor->nHeight < activation)
+            continue;
+        CBlock block;
+        if (!ReadBlockFromDisk(block, cursor, params.GetConsensus()))
+            return error("CatchUpAnchorBind(): ReadBlockFromDisk failed at %d", cursor->nHeight);
+        CBlockUndo blockUndo;
+        if (block.vtx.size() > 1) {
+            const CDiskBlockPos pos = cursor->GetUndoPos();
+            if (pos.IsNull() || !cursor->pprev ||
+                !UndoReadFromDisk(blockUndo, pos, cursor->pprev->GetBlockHash()) ||
+                blockUndo.vtxundo.size() + 1 != block.vtx.size())
+                return error("CatchUpAnchorBind(): missing undo data at %d", cursor->nHeight);
+        }
+        CAnchorBindCache layer(panchorbindcache);
+        for (size_t i = 0; i < block.vtx.size(); ++i) {
+            const CTransaction& tx = *block.vtx[i];
+            std::vector<Coin> coins;
+            if (!tx.IsCoinBase())
+                coins = blockUndo.vtxundo[i - 1].vprevout;
+            std::string strError;
+            if (!ApplyPQAnchorBind(tx, coins, layer, activation, cursor->nHeight, strError))
+                return error("CatchUpAnchorBind(): %s at %d", strError, cursor->nHeight);
+        }
+        if (!CommitAnchorBindLayer(layer, cursor->GetBlockHash()))
+            return error("CatchUpAnchorBind(): failed to commit height %d", cursor->nHeight);
+        if ((++counted % 10000) == 0)
+            LogPrintf("Anchor bind catch-up at height %d\n", cursor->nHeight);
+    }
+
+    panchorbindcache->SetBestBlock(tipHash);
+    if (!panchorbindcache->Flush())
+        return error("CatchUpAnchorBind(): failed to flush");
+    if (counted > 0)
+        LogPrintf("Anchor bind database caught up through %d blocks to %s\n", counted, tipHash.ToString());
+    return true;
+}
+
+bool CatchUpAuthChain(const CChainParams& params)
+{
+    if (!pauthchaincache || !pauthchaindb)
+        return true;
+    LOCK(cs_main);
+    if (!chainActive.Tip())
+        return true;
+
+    const uint256 tipHash = chainActive.Tip()->GetBlockHash();
+    uint256 marker;
+    const bool haveMarker = pauthchaincache->BestBlock(marker);
+    if (haveMarker && marker == tipHash)
+        return true;
+
+    const int activation = GetPQAssetActivationHeightLocked(chainActive.Tip(), params.GetConsensus());
+    if (activation < 0) {
+        pauthchaincache->SetBestBlock(tipHash);
+        return pauthchaincache->Flush();
+    }
+
+    const CBlockIndex* applied = nullptr;
+    if (haveMarker) {
+        auto it = mapBlockIndex.find(marker);
+        if (it != mapBlockIndex.end() && chainActive.Contains(it->second))
+            applied = it->second;
+    }
+    if (!applied) {
+        if (!pauthchaincache->Wipe())
+            return error("CatchUpAuthChain(): failed to reset the authorization chain index");
+        const CBlockIndex* first = chainActive[activation];
+        if (!first)
+            return error("CatchUpAuthChain(): activation height %d is not on the active chain", activation);
+        applied = first->pprev;
+    }
+
+    int counted = 0;
+    for (const CBlockIndex* cursor = applied ? chainActive.Next(applied) : chainActive.Genesis();
+         cursor; cursor = chainActive.Next(cursor)) {
+        if (cursor->nHeight < activation)
+            continue;
+        CBlock block;
+        if (!ReadBlockFromDisk(block, cursor, params.GetConsensus()))
+            return error("CatchUpAuthChain(): ReadBlockFromDisk failed at %d", cursor->nHeight);
+        CBlockUndo blockUndo;
+        if (block.vtx.size() > 1) {
+            const CDiskBlockPos pos = cursor->GetUndoPos();
+            if (pos.IsNull() || !cursor->pprev ||
+                !UndoReadFromDisk(blockUndo, pos, cursor->pprev->GetBlockHash()) ||
+                blockUndo.vtxundo.size() + 1 != block.vtx.size())
+                return error("CatchUpAuthChain(): missing undo data at %d", cursor->nHeight);
+        }
+        CAuthChainCache layer(pauthchaincache);
+        for (size_t i = 0; i < block.vtx.size(); ++i) {
+            const CTransaction& tx = *block.vtx[i];
+            std::vector<Coin> coins;
+            if (!tx.IsCoinBase())
+                coins = blockUndo.vtxundo[i - 1].vprevout;
+            std::set<std::string> touched;
+            std::set<uint256> fresh;
+            std::string strError;
+            if (!ApplyAuthChain(tx, coins, layer, activation, cursor->nHeight, touched, fresh, strError))
+                return error("CatchUpAuthChain(): %s at %d", strError, cursor->nHeight);
+        }
+        if (!CommitAuthChainLayer(layer, cursor->GetBlockHash()))
+            return error("CatchUpAuthChain(): failed to commit height %d", cursor->nHeight);
+        if ((++counted % 10000) == 0)
+            LogPrintf("Authorization chain catch-up at height %d\n", cursor->nHeight);
+    }
+
+    pauthchaincache->SetBestBlock(tipHash);
+    if (!pauthchaincache->Flush())
+        return error("CatchUpAuthChain(): failed to flush");
+    if (counted > 0)
+        LogPrintf("Authorization chain index caught up through %d blocks to %s\n", counted, tipHash.ToString());
     return true;
 }
 
@@ -5364,7 +7044,7 @@ bool LoadExternalBlockFile(const CChainParams& chainparams, FILE* fileIn, CDiskB
                 if (mapBlockIndex.count(hash) == 0 || (mapBlockIndex[hash]->nStatus & BLOCK_HAVE_DATA) == 0) {
                     LOCK(cs_main);
                     CValidationState state;
-                    if (AcceptBlock(pblock, state, chainparams, nullptr, true, dbp, nullptr, true)) {
+                    if (AcceptBlock(pblock, state, chainparams, nullptr, true, dbp, nullptr)) {
                         nLoaded++;
                     }
                     if (state.IsError()) {
@@ -5400,7 +7080,7 @@ bool LoadExternalBlockFile(const CChainParams& chainparams, FILE* fileIn, CDiskB
                                     head.ToString());
                             LOCK(cs_main);
                             CValidationState dummy;
-                            if (AcceptBlock(pblockrecursive, dummy, chainparams, nullptr, true, &it->second, nullptr, true))
+                            if (AcceptBlock(pblockrecursive, dummy, chainparams, nullptr, true, &it->second, nullptr))
                             {
                                 nLoaded++;
                                 queue.push_back(pblockrecursive->GetHash());
@@ -5796,46 +7476,60 @@ void SetEnforcedCoinbase(bool value)
     fCheckCoinbaseAssetsIsActive = value;
 }
 
-// Only used by test framework
-void SetTransferOverflow(bool value) {
-    fCheckTransferOverflowIsActive = value;
+void SetTransferScriptsSizeActive(bool value)
+{
+    fTransferScriptIsActive = value;
+}
+
+void SetMineableAssetsActive(bool value)
+{
+    fMineableAssetsIsActive = value;
+}
+
+void SetAssetsActive(bool value)
+{
+    fAssetsIsActive = value;
+}
+
+void SetRip5AssetsActive(bool value)
+{
+    fRip5IsActive = value;
 }
 
 bool AreEnforcedValuesDeployed()
 {
+    // Unit tests can explicitly enable this deployment without a chain.
     if (fEnforcedValuesIsActive)
         return true;
 
     const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_ENFORCE_VALUE);
-    if (thresholdState == THRESHOLD_ACTIVE || thresholdState == THRESHOLD_LOCKED_IN)
-        fEnforcedValuesIsActive = true;
-
-    return fEnforcedValuesIsActive;
+    return thresholdState == THRESHOLD_ACTIVE || thresholdState == THRESHOLD_LOCKED_IN;
 }
 
 bool AreCoinbaseCheckAssetsDeployed()
 {
+    // Unit tests can explicitly enable this deployment without a chain.
     if (fCheckCoinbaseAssetsIsActive)
         return true;
 
     const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_COINBASE_ASSETS);
-    if (thresholdState == THRESHOLD_ACTIVE)
-        fCheckCoinbaseAssetsIsActive = true;
-
-    return fCheckCoinbaseAssetsIsActive;
+    return thresholdState == THRESHOLD_ACTIVE;
 }
 
 bool AreAssetsDeployed()
 {
-
+    // Unit tests can explicitly enable the asset rules without a chain.
     if (fAssetsIsActive)
         return true;
 
     const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_ASSETS);
-    if (thresholdState == THRESHOLD_ACTIVE)
-        fAssetsIsActive = true;
+    return thresholdState == THRESHOLD_ACTIVE;
+}
 
-    return fAssetsIsActive;
+// Only used by test framework
+void SetAssetsDeployed(bool value)
+{
+    fAssetsIsActive = value;
 }
 
 bool IsRip5Active()
@@ -5844,10 +7538,7 @@ bool IsRip5Active()
         return true;
 
     const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_MSG_REST_ASSETS);
-    if (thresholdState == THRESHOLD_ACTIVE)
-        fRip5IsActive = true;
-
-    return fRip5IsActive;
+    return thresholdState == THRESHOLD_ACTIVE;
 }
 
 bool AreMessagesDeployed() {
@@ -5856,20 +7547,68 @@ bool AreMessagesDeployed() {
 }
 
 bool AreTransferScriptsSizeDeployed() {
-
     if (fTransferScriptIsActive)
         return true;
 
     const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_TRANSFER_SCRIPT_SIZE);
-    if (thresholdState == THRESHOLD_ACTIVE)
-        fTransferScriptIsActive = true;
-
-    return fTransferScriptIsActive;
+    return thresholdState == THRESHOLD_ACTIVE;
 }
 
 bool AreRestrictedAssetsDeployed() {
 
     return IsRip5Active();
+}
+
+bool AreAssetAuthDeployed()
+{
+    // F-02: no process-global latch. The answer is derived purely from the
+    // current chain tip so mempool/policy/RPC behavior cannot depend on the
+    // block-processing history of this process (deep invalidation, restart).
+    // Block validation must use the explicit block-contextual overload below.
+    const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_P2AH);
+    return thresholdState == THRESHOLD_ACTIVE;
+}
+
+bool AreAssetAuthDeployedAt(const CBlockIndex* pindexPrev)
+{
+    // F-01/F-02: block-contextual deployment query. Block validation and
+    // reorg reconnect must evaluate rules against the state at the block's
+    // parent, making acceptance deterministic regardless of process history.
+    if (pindexPrev == nullptr)
+        return false;
+    LOCK(cs_main);
+    return VersionBitsState(pindexPrev, GetParams().GetConsensus(), Consensus::DEPLOYMENT_P2AH, versionbitscache) == THRESHOLD_ACTIVE;
+}
+
+bool AssetAuthCoinPredatesActivation(const Coin& coin)
+{
+    // Mempool coins are created under the tip rule. Creation is rejected from
+    // the mempool before activation, so they do not keep the legacy spend.
+    if (coin.nHeight == MEMPOOL_HEIGHT)
+        return false;
+    const CBlockIndex* pprev = nullptr;
+    {
+        LOCK(cs_main);
+        // A height this chain cannot prove was pre-activation stays under the
+        // strict rule. Failing closed is what keeps a missing index from
+        // turning a post-activation output back into a hashlock.
+        if (chainActive.Tip() == nullptr || (int)coin.nHeight > chainActive.Height())
+            return false;
+        CBlockIndex* pindex = chainActive[coin.nHeight];
+        if (pindex == nullptr)
+            return false;
+        pprev = pindex->pprev;
+    }
+    return !AreAssetAuthDeployedAt(pprev);
+}
+
+bool AreAssetsDeployedAt(const CBlockIndex* pindexPrev)
+{
+    // R-01/F-05: block-contextual assets deployment for undo/disconnect/index paths.
+    if (pindexPrev == nullptr)
+        return false;
+    LOCK(cs_main);
+    return VersionBitsState(pindexPrev, GetParams().GetConsensus(), Consensus::DEPLOYMENT_ASSETS, versionbitscache) == THRESHOLD_ACTIVE;
 }
 
 bool IsDGWActive(unsigned int nBlockNumber) {
@@ -5895,19 +7634,32 @@ bool IsRestrictedActive(unsigned int nBlockNumber)
 
 bool IsTransferOverflowCheckDeployed()
 {
-    if (fCheckTransferOverflowIsActive)
+    LOCK(cs_main);
+    return IsTransferOverflowCheckActiveLocked(chainActive.Tip(), GetParams().GetConsensus());
+}
+
+bool IsMineableAssetsDeployed()
+{
+    if (fMineableAssetsIsActive)
         return true;
 
-    const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_TRANSFER_OVERFLOW);
+    const ThresholdState thresholdState = VersionBitsTipState(GetParams().GetConsensus(), Consensus::DEPLOYMENT_MINEABLE_ASSETS);
     if (thresholdState == THRESHOLD_ACTIVE)
-        fCheckTransferOverflowIsActive = true;
+        fMineableAssetsIsActive = true;
 
-    return fCheckTransferOverflowIsActive;
+    return fMineableAssetsIsActive;
 }
 
 CAssetsCache* GetCurrentAssetCache()
 {
     return passets;
+}
+
+/** RIP-25: Post-Quantum Signatures deployment check at active-chain tip. */
+bool IsPQHybridDeployed()
+{
+    LOCK(cs_main);
+    return IsPQHybridActiveLocked(chainActive.Tip(), GetParams().GetConsensus());
 }
 /** RVN END */
 

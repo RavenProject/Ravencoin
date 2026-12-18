@@ -7,6 +7,7 @@
 """Test Wallet encryption"""
 
 import time
+from test_framework.authproxy import JSONRPCException
 from test_framework.test_framework import RavenTestFramework
 from test_framework.util import assert_equal, assert_raises_rpc_error
 
@@ -25,8 +26,22 @@ class WalletEncryptionTest(RavenTestFramework):
         assert_equal(privkey[:1], "c")
         assert_equal(len(privkey), 52)
 
-        # Encrypt the wallet
-        self.nodes[0].node_encrypt_wallet(passphrase)
+        # Encrypt the wallet. A build whose Berkeley DB leaves page slack
+        # uncleared (FINDING-168) must refuse up front and change nothing.
+        try:
+            self.nodes[0].encryptwallet(passphrase)
+        except JSONRPCException as e:
+            if "Wallet encryption is not supported by this build" not in e.error['message']:
+                raise
+            self.log.info("encryptwallet refused on this Berkeley DB build; checking the wallet is untouched")
+            assert_equal(e.error['code'], -16)
+            assert_equal(self.nodes[0].dumpprivkey(address), privkey)
+            self.restart_node(0)
+            assert_equal(self.nodes[0].dumpprivkey(address), privkey)
+            assert 'unlocked_until' not in self.nodes[0].getwalletinfo()
+            self.log.info("Skipping the encrypted-wallet checks: encryption needs the patched Berkeley DB 4.8")
+            return
+        self.nodes[0].wait_until_stopped()
         self.start_node(0)
 
         # Test that the wallet is encrypted

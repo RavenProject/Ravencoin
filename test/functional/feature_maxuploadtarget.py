@@ -39,7 +39,10 @@ class MaxUploadTest(RavenTestFramework):
     def set_test_params(self):
         self.setup_clean_chain = True
         self.num_nodes = 1
-        self.maxuploadtarget = 11200
+        # The node keeps back a day of maximum-size blocks (1440 x GetMaxBlockSerializedSize())
+        # for relaying new blocks. In 5.0 that is the 16 MB RIP-25 ceiling, about 21,973 MiB, so
+        # the target must be above it or no historical block is ever served.
+        self.maxuploadtarget = 22200
         self.extra_args = [["-maxuploadtarget=%s" % self.maxuploadtarget, "-blockmaxsize=999000"]]
 
         # Cache for utxos, as the listunspent may take a long time later in the test
@@ -97,14 +100,14 @@ class MaxUploadTest(RavenTestFramework):
 
         block_rate_minutes = 1
         blocks_per_day = 24 * 60 / block_rate_minutes
-        max_block_serialized_size = 8000000  # This is MAX_BLOCK_SERIALIZED_SIZE_RIP2
+        max_block_serialized_size = 16000000  # MAX_BLOCK_SERIALIZED_SIZE_RIP25_PHASE2, see GetMaxBlockSerializedSize()
         max_bytes_per_day = self.maxuploadtarget * 1024 * 1024
         daily_buffer = blocks_per_day * max_block_serialized_size
         max_bytes_available = max_bytes_per_day - daily_buffer
         success_count = max_bytes_available // old_block_size
 
-        # 224051200B will be reserved for relaying new blocks, so expect this to
-        # succeed for ~236 tries.
+        # 23040000000B will be reserved for relaying new blocks, leaving 238387200B,
+        # so expect this to succeed for ~250 tries.
         for i in range(int(success_count)):
             test_nodes[0].send_message(getdata_request)
             test_nodes[0].sync_with_ping()

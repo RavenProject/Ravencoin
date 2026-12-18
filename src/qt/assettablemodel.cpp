@@ -38,17 +38,17 @@ public:
 #ifdef ENABLE_WALLET
     void refreshWallet() {
         qDebug() << "AssetTablePriv::refreshWallet";
-        cachedBalances.clear();
         auto currentActiveAssetCache = GetCurrentAssetCache();
         if (currentActiveAssetCache) {
             {
                 LOCK(cs_main);
                 std::map<std::string, CAmount> balances;
                 std::map<std::string, std::vector<COutput> > outputs;
-                if (!GetAllMyAssetBalances(outputs, balances)) {
+                if (!GetAllMyAssetBalances(parent->walletModel->getWallet(), outputs, balances)) {
                     qWarning("AssetTablePriv::refreshWallet: Error retrieving asset balances");
                     return;
                 }
+                QList<AssetRecord> refreshedBalances;
                 std::set<std::string> setAssetsToSkip;
                 auto bal = balances.begin();
                 for (; bal != balances.end(); bal++) {
@@ -70,8 +70,9 @@ public:
                         units = assetData.units;
                         ipfsHash = assetData.strIPFSHash;
                         // If we have the administrator asset, add it to the skip listå
-                        if (balances.count(bal->first + OWNER_TAG)) {
-                            setAssetsToSkip.insert(bal->first + OWNER_TAG);
+                        const std::string owner_name = GetAssetOwnerName(bal->first);
+                        if (balances.count(owner_name)) {
+                            setAssetsToSkip.insert(owner_name);
                         } else {
                             fIsAdministrator = false;
                         }
@@ -79,13 +80,22 @@ public:
                         // Asset is an administrator asset, if we own assets that is administrators, skip this balance
                         std::string name = bal->first;
                         name.pop_back();
-                        if (balances.count(name)) {
+                        if (balances.count(name) || balances.count("$" + name)) {
                             setAssetsToSkip.insert(bal->first);
                             continue;
                         }
                     }
-                    cachedBalances.append(AssetRecord(bal->first, bal->second, units, fIsAdministrator, EncodeAssetData(ipfsHash)));
+                    int64_t assetTime = 0;
+                    const auto outputsIt = outputs.find(bal->first);
+                    if (outputsIt != outputs.end()) {
+                        for (const auto& txout : outputsIt->second) {
+                            if (txout.tx && (assetTime == 0 || txout.tx->GetTxTime() < assetTime))
+                                assetTime = txout.tx->GetTxTime();
+                        }
+                    }
+                    refreshedBalances.append(AssetRecord(bal->first, bal->second, units, fIsAdministrator, EncodeAssetData(ipfsHash), assetTime));
                 }
+                cachedBalances = refreshedBalances;
             }
         }
     }
@@ -163,6 +173,10 @@ QVariant AssetTableModel::data(const QModelIndex &index, int role) const
             return rec->fIsAdministrator;
         case AssetIPFSHashRole:
             return QString::fromStdString(rec->ipfshash);
+        case AssetDateRole:
+            // int64_t is long on LP64 Linux, which QVariant cannot pick a
+            // constructor for; qlonglong keeps the full range for sorting.
+            return static_cast<qlonglong>(rec->nTime);
         case AssetIPFSHashDecorationRole:
         {
             if (index.column() == Quantity)

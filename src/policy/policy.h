@@ -12,7 +12,9 @@
 #include "script/interpreter.h"
 #include "script/standard.h"
 
+#include <set>
 #include <string>
+#include <vector>
 
 class CCoinsViewCache;
 class CTxOut;
@@ -40,6 +42,8 @@ static const unsigned int MAX_STANDARD_P2WSH_STACK_ITEMS = 100;
 static const unsigned int MAX_STANDARD_P2WSH_STACK_ITEM_SIZE = 80;
 /** The maximum size of a standard witnessScript */
 static const unsigned int MAX_STANDARD_P2WSH_SCRIPT_SIZE = 3600;
+/** Signature checks a standard witness-v3 script may contain: enough for any m-of-n template */
+static const unsigned int MAX_STANDARD_PQ_SCRIPT_SIGOPS = 20;
 /** Min feerate for defining dust. Historically this has been based on the
  * minRelayTxFee, however changing the dust limit changes which transactions are
  * standard and should be done with care and ideally rarely. It makes sense to
@@ -50,6 +54,10 @@ static const unsigned int DUST_RELAY_TX_FEE = 3000;
  * Standard script verification flags that standard transactions will comply
  * with. However scripts violating these flags may still be present in valid
  * blocks and we must accept those blocks.
+ *
+ * RIP-25 is intentionally not included here unconditionally: witness-v2
+ * verification is added by mempool validation only after DEPLOYMENT_PQ_HYBRID
+ * is ACTIVE, preserving the soft-fork activation boundary.
  */
 static const unsigned int STANDARD_SCRIPT_VERIFY_FLAGS = MANDATORY_SCRIPT_VERIFY_FLAGS |
                                                          SCRIPT_VERIFY_DERSIG |
@@ -78,7 +86,25 @@ CAmount GetDustThreshold(const CTxOut& txout, const CFeeRate& dustRelayFee);
 
 bool IsDust(const CTxOut& txout, const CFeeRate& dustRelayFee);
 
+/**
+ * RIP-25 post-quantum pins: the index of the first native witness v2/v3 output
+ * to each program that the same outputs also pay an asset to. A pin may carry
+ * any amount from 1 sat, so it is exempt from the dust rule.
+ */
+std::set<uint32_t> GetPQPinOutputIndexes(const std::vector<CTxOut>& vout);
+
 bool IsStandard(const CScript& scriptPubKey, txnouttype& whichType, const bool witnessEnabled = false);
+
+/** RIP-25 policy predicates shared by admission and reorg cleanup. */
+/** RIP-25 v3: at most this many witness items besides the witness script are standard. */
+static const unsigned int MAX_STANDARD_PQ_SCRIPT_STACK_ITEMS = 100;
+bool IsPQWitnessV2Program(const CScript& scriptPubKey);
+bool HasPQWitnessV2Output(const CTransaction& tx);
+bool HasPQOnlyAssetOutput(const CTransaction& tx);
+/** RIP-25: native witness-v4 P2AH outputs or P2AH-held asset outputs */
+bool HasAssetAuthOutput(const CTransaction& tx);
+bool SpendsPQWitnessV2Program(const CTxIn& txin, const CScript& prevScriptPubKey);
+
     /**
      * Check for standard transaction types
      * @return True if all outputs (scriptPubKeys) use only standard transaction forms

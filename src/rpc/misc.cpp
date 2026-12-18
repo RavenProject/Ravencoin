@@ -14,6 +14,7 @@
 #include "net.h"
 #include "netbase.h"
 #include "rpc/blockchain.h"
+#include "rpc/misc.h"
 #include "rpc/server.h"
 #include "timedata.h"
 #include "txmempool.h"
@@ -27,11 +28,25 @@
 #include "warnings.h"
 
 #include <stdint.h>
+#include <limits>
 #ifdef HAVE_MALLOC_INFO
 #include <malloc.h>
 #endif
 
 #include <univalue.h>
+
+bool AddToReceivedAmount(uint64_t& received, CAmount delta)
+{
+    if (delta <= 0)
+        return true;
+
+    const uint64_t amount = static_cast<uint64_t>(delta);
+    if (received > std::numeric_limits<uint64_t>::max() - amount)
+        return false;
+
+    received += amount;
+    return true;
+}
 
 /**
  * @note Do not add or change anything in the information returned by this
@@ -164,6 +179,48 @@ public:
         }
         return obj;
     }
+
+    UniValue operator()(const WitnessV2PQDestination &dest) const {
+        UniValue obj(UniValue::VOBJ);
+        obj.push_back(Pair("isscript", false));
+        obj.push_back(Pair("ispqaddress", true));
+        obj.push_back(Pair("witness_version", 2));
+        obj.push_back(Pair("witness_program", dest.witnessProgram.GetHex()));
+        return obj;
+    }
+
+    UniValue operator()(const WitnessV3PQScriptDestination &dest) const {
+        UniValue obj(UniValue::VOBJ);
+        obj.push_back(Pair("isscript", true));
+        obj.push_back(Pair("ispqscript", true));
+        obj.push_back(Pair("witness_version", 3));
+        obj.push_back(Pair("witness_program", dest.scriptHash.GetHex()));
+        return obj;
+    }
+
+    UniValue operator()(const CAssetAuthID &assetAuthID) const {
+        UniValue obj(UniValue::VOBJ);
+        obj.push_back(Pair("isscript", false));
+        obj.push_back(Pair("isassetauth", true));
+        if (pwallet) {
+            std::vector<unsigned char> vchPreimage;
+            if (pwallet->GetAssetAuthPreimage(assetAuthID, vchPreimage)) {
+                CAssetAuthPreimage preimage;
+                std::string strStrictError;
+                if (!AssetAuthPreimageStrictFromRaw(vchPreimage, preimage, strStrictError)) {
+                    return obj;
+                }
+                obj.push_back(Pair("preimage", HexStr(vchPreimage)));
+                obj.push_back(Pair("sigsrequired", preimage.nRequired));
+                UniValue a(UniValue::VARR);
+                for (const std::string& name : preimage.vOwnerAssetNames) {
+                    a.push_back(name);
+                }
+                obj.push_back(Pair("owner_assets", a));
+            }
+        }
+        return obj;
+    }
 };
 #endif
 
@@ -183,6 +240,11 @@ UniValue validateaddress(const JSONRPCRequest& request)
             "  \"ismine\" : true|false,        (boolean) If the address is yours or not\n"
             "  \"iswatchonly\" : true|false,   (boolean) If the address is watchonly\n"
             "  \"isscript\" : true|false,      (boolean) If the key is a script\n"
+            "  \"ispqaddress\" : true,         (boolean, optional) The address is a post-quantum key (witness v2)\n"
+            "  \"ispqscript\" : true,          (boolean, optional) The address is a post-quantum script (witness v3)\n"
+            "  \"isassetauth\" : true,         (boolean, optional) The address is a P2AH (witness v4)\n"
+            "  \"witness_version\" : n,        (numeric, optional) The witness version of a v2, v3 or v4 address\n"
+            "  \"witness_program\" : \"hex\",  (string, optional) The 32-byte witness program of a v2, v3 or v4 address\n"
             "  \"script\" : \"type\"             (string, optional) The output script type. Possible types: nonstandard, pubkey, pubkeyhash, scripthash, multisig, nulldata, witness_v0_keyhash, witness_v0_scripthash\n"
             "  \"hex\" : \"hex\",                (string, optional) The redeemscript for the p2sh address\n"
             "  \"addresses\"                   (string, optional) Array of addresses associated with the known redeemscript\n"
@@ -197,6 +259,7 @@ UniValue validateaddress(const JSONRPCRequest& request)
             "  \"timestamp\" : timestamp,        (number, optional) The creation time of the key if available in seconds since epoch (Jan 1 1970 GMT)\n"
             "  \"hdkeypath\" : \"keypath\"       (string, optional) The HD keypath if the key is HD and available\n"
             "  \"hdmasterkeyid\" : \"<hash160>\" (string, optional) The Hash160 of the HD master pubkey\n"
+            "  \"isassetid\" : true,             (boolean, optional) The address is the holder ID half of an asset destination in this wallet. It has no private key: never pay RVN to it\n"
             "}\n"
             "\nExamples:\n"
             + HelpExampleCli("validateaddress", "\"1PSSGeFHDnKNxiEyFrD1wcEaHr9hrQDDWc\"")
@@ -230,6 +293,9 @@ UniValue validateaddress(const JSONRPCRequest& request)
         ret.push_back(Pair("iswatchonly", bool(mine & ISMINE_WATCH_ONLY)));
         UniValue detail = boost::apply_visitor(DescribeAddressVisitor(pwallet), dest);
         ret.pushKVs(detail);
+        if (pwallet && pwallet->IsOwnAssetID(dest)) {
+            ret.push_back(Pair("isassetid", true));
+        }
         if (pwallet && pwallet->mapAddressBook.count(dest)) {
             ret.push_back(Pair("account", pwallet->mapAddressBook[dest].name));
         }
@@ -657,22 +723,43 @@ bool getAddressFromIndex(const int &type, const uint160 &hash, std::string &addr
         address = CRavenAddress(CScriptID(hash)).ToString();
     } else if (type == 1) {
         address = CRavenAddress(CKeyID(hash)).ToString();
+    } else if (type == 3) {
+        /** RVN START */
+        address = AssetAuthIndexLabel(hash);
+        /** RVN END */
     } else {
         return false;
     }
     return true;
 }
 
+//! Adds the index keys of an address. A P2AH has two: its native RVN outputs are
+//! type 3 and the assets it holds are type 1, both under Hash160 of its program.
+//! A protected asset destination ("assetID|PQ address") maps to its holder ID.
+static void AddAddressIndexKeys(const std::string& str, std::vector<std::pair<uint160, int> >& addresses)
+{
+    CKeyID assetID;
+    uint256 program;
+    int nVersion = 0;
+    if (DecodeProtectedAssetDestination(str, assetID, program, nVersion)) {
+        const uint160 hashBytes(assetID);
+        addresses.push_back(std::make_pair(hashBytes, 1));
+        if (nVersion == 4)
+            addresses.push_back(std::make_pair(hashBytes, 3));
+        return;
+    }
+    CRavenAddress address(str);
+    uint160 hashBytes;
+    int type = 0;
+    if (!address.GetIndexKey(hashBytes, type))
+        throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
+    addresses.push_back(std::make_pair(hashBytes, type));
+}
+
 bool getAddressesFromParams(const UniValue& params, std::vector<std::pair<uint160, int> > &addresses)
 {
     if (params[0].isStr()) {
-        CRavenAddress address(params[0].get_str());
-        uint160 hashBytes;
-        int type = 0;
-        if (!address.GetIndexKey(hashBytes, type)) {
-            throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
-        }
-        addresses.push_back(std::make_pair(hashBytes, type));
+        AddAddressIndexKeys(params[0].get_str(), addresses);
     } else if (params[0].isObject()) {
 
         UniValue addressValues = find_value(params[0].get_obj(), "addresses");
@@ -684,19 +771,47 @@ bool getAddressesFromParams(const UniValue& params, std::vector<std::pair<uint16
 
         for (std::vector<UniValue>::iterator it = values.begin(); it != values.end(); ++it) {
 
-            CRavenAddress address(it->get_str());
-            uint160 hashBytes;
-            int type = 0;
-            if (!address.GetIndexKey(hashBytes, type)) {
-                throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
-            }
-            addresses.push_back(std::make_pair(hashBytes, type));
+            AddAddressIndexKeys(it->get_str(), addresses);
         }
     } else {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
 
     return true;
+}
+
+//! The address index keeps only Hash160 of a P2AH's program, which can't be turned back
+//! into its address. A query knows the addresses it asked about, so it can name those;
+//! any other P2AH keeps the index label.
+static std::map<uint160, std::string> RequestedP2AHAddresses(const UniValue& params)
+{
+    std::vector<std::string> requested;
+    if (params[0].isStr()) {
+        requested.push_back(params[0].get_str());
+    } else if (params[0].isObject()) {
+        for (const UniValue& value : find_value(params[0].get_obj(), "addresses").getValues())
+            requested.push_back(value.get_str());
+    }
+    std::map<uint160, std::string> result;
+    for (const std::string& str : requested) {
+        CKeyID assetID;
+        uint256 program;
+        int nVersion = 0;
+        if (DecodeProtectedAssetDestination(str, assetID, program, nVersion) && nVersion == 4)
+            result[uint160(assetID)] = str;
+    }
+    return result;
+}
+
+//! getAddressFromIndex, naming a P2AH the query asked about.
+static bool getAddressFromIndex(const int &type, const uint160 &hash, const std::map<uint160, std::string>& p2ahAddresses, std::string &address)
+{
+    const auto it = p2ahAddresses.find(hash);
+    if (it != p2ahAddresses.end()) {
+        address = it->second;
+        return true;
+    }
+    return getAddressFromIndex(type, hash, address);
 }
 
 bool heightSort(std::pair<CAddressUnspentKey, CAddressUnspentValue> a,
@@ -719,7 +834,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "},\n"
@@ -727,7 +842,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
             "\nResult:\n"
             "[\n"
             "  {\n"
-            "    \"address\"  (string) The base58check encoded address\n"
+            "    \"address\"  (string) The address\n"
             "    \"assetName\"  (string) The name of the associated asset (RVN for Ravencoin)\n"
             "    \"txid\"  (string) The related txid\n"
             "    \"index\"  (number) The related input or output index\n"
@@ -749,6 +864,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
     if (!getAddressesFromParams(request.params, addresses)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
+    const std::map<uint160, std::string> p2ahAddresses = RequestedP2AHAddresses(request.params);
 
     bool includeAssets = false;
     if (request.params.size() > 1) {
@@ -779,7 +895,7 @@ UniValue getaddressmempool(const JSONRPCRequest& request)
          it != indexes.end(); it++) {
 
         std::string address;
-        if (!getAddressFromIndex(it->first.type, it->first.addressBytes, address)) {
+        if (!getAddressFromIndex(it->first.type, it->first.addressBytes, p2ahAddresses, address)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type");
         }
 
@@ -810,7 +926,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ],\n"
             "  \"chainInfo\",  (boolean, optional, default false) Include chain info with results\n"
@@ -819,7 +935,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
             "\nResult\n"
             "[\n"
             "  {\n"
-            "    \"address\"  (string) The address base58check encoded\n"
+            "    \"address\"  (string) The address\n"
             "    \"assetName\" (string) The asset associated with the UTXOs (RVN for Ravencoin)\n"
             "    \"txid\"  (string) The output txid\n"
             "    \"height\"  (number) The block height\n"
@@ -855,6 +971,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
     if (!getAddressesFromParams(request.params, addresses)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
+    const std::map<uint160, std::string> p2ahAddresses = RequestedP2AHAddresses(request.params);
 
     std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue> > unspentOutputs;
 
@@ -877,7 +994,7 @@ UniValue getaddressutxos(const JSONRPCRequest& request)
     for (std::vector<std::pair<CAddressUnspentKey, CAddressUnspentValue> >::const_iterator it=unspentOutputs.begin(); it!=unspentOutputs.end(); it++) {
         UniValue output(UniValue::VOBJ);
         std::string address;
-        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, address)) {
+        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, p2ahAddresses, address)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type");
         }
 
@@ -922,7 +1039,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "  \"start\" (number) The start block height\n"
@@ -938,7 +1055,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
             "    \"txid\"  (string) The related txid\n"
             "    \"index\"  (number) The related input or output index\n"
             "    \"height\"  (number) The block height\n"
-            "    \"address\"  (string) The base58check encoded address\n"
+            "    \"address\"  (string) The address\n"
             "  }\n"
             "]\n"
             "\nExamples:\n"
@@ -985,6 +1102,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
     if (!getAddressesFromParams(request.params, addresses)) {
         throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Invalid address");
     }
+    const std::map<uint160, std::string> p2ahAddresses = RequestedP2AHAddresses(request.params);
 
     std::vector<std::pair<CAddressIndexKey, CAmount> > addressIndex;
 
@@ -1004,7 +1122,7 @@ UniValue getaddressdeltas(const JSONRPCRequest& request)
 
     for (std::vector<std::pair<CAddressIndexKey, CAmount> >::const_iterator it=addressIndex.begin(); it!=addressIndex.end(); it++) {
         std::string address;
-        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, address)) {
+        if (!getAddressFromIndex(it->first.type, it->first.hashBytes, p2ahAddresses, address)) {
             throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, "Unknown address type");
         }
 
@@ -1060,7 +1178,7 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses:\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "},\n"
@@ -1110,24 +1228,23 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
         }
 
         //assetName -> (received, balance)
-        std::map<std::string, std::pair<CAmount, CAmount>> balances;
+        std::map<std::string, std::pair<uint64_t, CAmount>> balances;
 
         for (std::vector<std::pair<CAddressIndexKey, CAmount> >::const_iterator it = addressIndex.begin();
              it != addressIndex.end(); it++) {
             std::string assetName = it->first.asset;
             if (balances.count(assetName) == 0) {
-                balances[assetName] = std::make_pair(0, 0);
+                balances[assetName] = std::make_pair(uint64_t{0}, CAmount{0});
             }
-            if (it->second > 0) {
-                balances[assetName].first += it->second;
+            if (!AddToReceivedAmount(balances[assetName].first, it->second)) {
+                throw JSONRPCError(RPC_MISC_ERROR, "Address received amount exceeds uint64 range");
             }
             balances[assetName].second += it->second;
         }
 
         UniValue result(UniValue::VARR);
 
-        for (std::map<std::string, std::pair<CAmount, CAmount>>::const_iterator it = balances.begin();
-                it != balances.end(); it++) {
+        for (auto it = balances.cbegin(); it != balances.cend(); ++it) {
             UniValue balance(UniValue::VOBJ);
             balance.push_back(Pair("assetName", it->first));
             balance.push_back(Pair("balance", it->second.second));
@@ -1147,12 +1264,12 @@ UniValue getaddressbalance(const JSONRPCRequest& request)
         }
 
         CAmount balance = 0;
-        CAmount received = 0;
+        uint64_t received = 0;
 
         for (std::vector<std::pair<CAddressIndexKey, CAmount> >::const_iterator it = addressIndex.begin();
              it != addressIndex.end(); it++) {
-            if (it->second > 0) {
-                received += it->second;
+            if (!AddToReceivedAmount(received, it->second)) {
+                throw JSONRPCError(RPC_MISC_ERROR, "Address received amount exceeds uint64 range");
             }
             balance += it->second;
         }
@@ -1176,7 +1293,7 @@ UniValue getaddresstxids(const JSONRPCRequest& request)
             "{\n"
             "  \"addresses\"\n"
             "    [\n"
-            "      \"address\"  (string) The base58check encoded address\n"
+            "      \"address\"  (string) The address\n"
             "      ,...\n"
             "    ]\n"
             "  \"start\" (number, optional) The start block height\n"

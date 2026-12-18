@@ -65,6 +65,10 @@ void TxToJSON(const CTransaction& tx, const uint256 hashBlock, UniValue& entry, 
                         in.pushKV("address", CRavenAddress(CKeyID(spentInfo.addressHash)).ToString());
                     } else if (spentInfo.addressType == 2) {
                         in.pushKV("address", CRavenAddress(CScriptID(spentInfo.addressHash)).ToString());
+                    } else if (spentInfo.addressType == 3) {
+                        /** RVN START */
+                        in.pushKV("address", AssetAuthIndexLabel(spentInfo.addressHash));
+                        /** RVN END */
                     }
                 }
                 newVin.push_back(in);
@@ -164,9 +168,10 @@ UniValue getrawtransaction(const JSONRPCRequest& request)
             "         \"reqSigs\" : n,            (numeric) The required sigs\n"
             "         \"type\" : \"pubkeyhash\",  (string) The type, eg 'pubkeyhash'\n"
             "         \"addresses\" : [           (json array of string)\n"
-            "           \"address\"        (string) raven address\n"
+            "           \"address\"        (string) raven address. For a protected asset output, the holder: assetID|PQ address, or a P2AH address\n"
             "           ,...\n"
-            "         ]\n"
+            "         ],\n"
+            "         \"holder_id\" : \"id\"   (string, optional) For a protected asset output, the 20-byte holder ID that tag and freeze RPCs and snapshots use. It has no private key: never pay RVN to it\n"
             "       }\n"
             "     }\n"
             "     ,...\n"
@@ -354,6 +359,10 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
             "Returns hex-encoded raw transaction.\n"
             "Note that the transaction's inputs are not signed, and\n"
             "it is not stored in the wallet or transmitted to the network.\n"
+            "After PQ asset activation, asset output keys and owner/root change fields\n"
+            "must use canonical PQ-only descriptors. Spending a protected asset\n"
+            "also requires a supplied, funded native witness-v2 input with the same\n"
+            "PQ program; this RPC does not select or fund that anchor.\n"
 
             "\nPaying for Asset Operations:\n"
             "  Some operations require an amount of RVN to be sent to a burn address:\n"
@@ -660,6 +669,41 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
     auto currentActiveAssetCache = GetCurrentAssetCache();
 
+    bool pqAssetsActive;
+    {
+        LOCK(cs_main);
+        const int activationHeight = GetPQAssetActivationHeightForPrev(
+            chainActive.Tip(), GetParams().GetConsensus());
+        pqAssetsActive = activationHeight >= 0 && chainActive.Height() + 1 >= activationHeight;
+    }
+
+    const auto decodeAssetChange = [&](const std::string& address, const std::string& field,
+                                       uint256& program, int& nVersion) -> CTxDestination {
+        if (pqAssetsActive) {
+            CKeyID classicalKey;
+            if (!DecodeProtectedAssetDestination(address, classicalKey, program, nVersion))
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                    "Invalid parameter, " + field + " must be a canonical PQ-only asset destination");
+            return classicalKey;
+        }
+        const CTxDestination destination = DecodeDestination(address);
+        if (!IsValidDestination(destination))
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                "Invalid parameter, " + field + " is not a valid Ravencoin address");
+        if (!IsSupportedAssetDestination(destination))
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                "Invalid parameter, " + field + " must be a legacy P2PKH address");
+        return destination;
+    };
+
+    const auto tagAssetScript = [](CScript& script, const uint256& program, int nVersion) {
+        CScript tagged;
+        if (!BuildPQOnlyAssetScript(script, program, tagged, nVersion))
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                "Could not construct a canonical PQ asset output");
+        script = std::move(tagged);
+    };
+
     std::set<CTxDestination> destinations;
     std::vector<std::string> addrList = sendTo.getKeys();
     for (const std::string& name_ : addrList) {
@@ -670,12 +714,25 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
             CTxOut out(0, CScript() << OP_RETURN << data);
             rawTx.vout.push_back(out);
         } else {
-            CTxDestination destination = DecodeDestination(name_);
+            const bool isAssetOutput = sendTo[name_].type() == UniValue::VOBJ;
+            CTxDestination destination;
+            uint256 assetProgram;
+            int assetHolderVersion = 2;
+            if (pqAssetsActive && isAssetOutput) {
+                CKeyID classicalKey;
+                if (!DecodeProtectedAssetDestination(name_, classicalKey, assetProgram, assetHolderVersion))
+                    throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY,
+                        "Active PQ asset output requires a canonical PQ-only asset destination");
+                destination = classicalKey;
+            } else {
+                destination = DecodeDestination(name_);
+            }
             if (!IsValidDestination(destination)) {
                 throw JSONRPCError(RPC_INVALID_ADDRESS_OR_KEY, std::string("Invalid Raven address: ") + name_);
             }
 
-            if (!destinations.insert(destination).second) {
+            if (!(pqAssetsActive && isAssetOutput) &&
+                !destinations.insert(destination).second) {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid parameter, duplicated address: ") + name_);
             }
 
@@ -690,6 +747,13 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
             }
             /** RVN COIN START **/
             else if (sendTo[name_].type() == UniValue::VOBJ) {
+                const size_t firstAssetOutput = rawTx.vout.size();
+                if (!IsSupportedAssetDestination(destination)) {
+                    throw JSONRPCError(
+                        RPC_INVALID_ADDRESS_OR_KEY,
+                        "Ravencoin asset outputs require a legacy P2PKH address; RIP-25 witness-v2 destinations protect native RVN only");
+                }
+
                 auto asset_ = sendTo[name_].get_obj();
                 auto assetKey_ = asset_.getKeys()[0];
 
@@ -890,8 +954,12 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                         fHasOwnerChange = true;
                     }
 
-                    if (fHasOwnerChange && !IsValidDestinationString(owner_change_address.get_str()))
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, owner_change_address is not a valid Ravencoin address");
+                    CTxDestination ownerChangeDestination;
+                    uint256 ownerChangeProgram;
+                    int ownerChangeVersion = 2;
+                    if (fHasOwnerChange)
+                        ownerChangeDestination = decodeAssetChange(
+                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram, ownerChangeVersion);
 
                     if (IsAssetNameAnRestricted(asset_name.get_str()))
                         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, asset_name can't be a restricted asset name. Please use reissue_restricted with the correct parameters");
@@ -908,12 +976,14 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     // Create the scripts for the change of the ownership token
                     CScript owner_asset_transfer_script;
                     if (fHasOwnerChange)
-                        owner_asset_transfer_script = GetScriptForDestination(DecodeDestination(owner_change_address.get_str()));
+                        owner_asset_transfer_script = GetScriptForDestination(ownerChangeDestination);
                     else
                         owner_asset_transfer_script = GetScriptForDestination(destination);
 
                     CAssetTransfer transfer_owner(asset_name.get_str() + OWNER_TAG, OWNER_ASSET_AMOUNT);
                     transfer_owner.ConstructTransaction(owner_asset_transfer_script);
+                    if (pqAssetsActive && fHasOwnerChange)
+                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram, ownerChangeVersion);
 
                     // Create the scripts for the reissued assets
                     CScript scriptReissueAsset = GetScriptForDestination(destination);
@@ -1057,8 +1127,12 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                         fHasOwnerChange = true;
                     }
 
-                    if (fHasOwnerChange && !IsValidDestinationString(owner_change_address.get_str()))
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, owner_change_address is not a valid Ravencoin address");
+                    CTxDestination ownerChangeDestination;
+                    uint256 ownerChangeProgram;
+                    int ownerChangeVersion = 2;
+                    if (fHasOwnerChange)
+                        ownerChangeDestination = decodeAssetChange(
+                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram, ownerChangeVersion);
 
                     UniValue ipfs_hash = "";
                     if (has_ipfs.get_int() == 1) {
@@ -1098,12 +1172,14 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     // Construct the owner change script
                     CScript owner_asset_transfer_script;
                     if (fHasOwnerChange)
-                        owner_asset_transfer_script = GetScriptForDestination(DecodeDestination(owner_change_address.get_str()));
+                        owner_asset_transfer_script = GetScriptForDestination(ownerChangeDestination);
                     else
                         owner_asset_transfer_script = GetScriptForDestination(destination);
 
                     CAssetTransfer transfer_owner(strAssetName.substr(1, strAssetName.size()) + OWNER_TAG, OWNER_ASSET_AMOUNT);
                     transfer_owner.ConstructTransaction(owner_asset_transfer_script);
+                    if (pqAssetsActive && fHasOwnerChange)
+                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram, ownerChangeVersion);
 
                     // Construct the verifier string script
                     CScript verifier_string_script;
@@ -1182,9 +1258,12 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                         fHasOwnerChange = true;
                     }
 
-                    if (fHasOwnerChange && !IsValidDestinationString(owner_change_address.get_str()))
-                        throw JSONRPCError(RPC_INVALID_PARAMETER,
-                                           "Invalid parameter, owner_change_address is not a valid Ravencoin address");
+                    CTxDestination ownerChangeDestination;
+                    uint256 ownerChangeProgram;
+                    int ownerChangeVersion = 2;
+                    if (fHasOwnerChange)
+                        ownerChangeDestination = decodeAssetChange(
+                            owner_change_address.get_str(), "owner_change_address", ownerChangeProgram, ownerChangeVersion);
 
                     std::string strAssetName = asset_name.get_str();
 
@@ -1218,13 +1297,14 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     // Create the scripts for the change of the ownership token
                     CScript owner_asset_transfer_script;
                     if (fHasOwnerChange)
-                        owner_asset_transfer_script = GetScriptForDestination(
-                                DecodeDestination(owner_change_address.get_str()));
+                        owner_asset_transfer_script = GetScriptForDestination(ownerChangeDestination);
                     else
                         owner_asset_transfer_script = GetScriptForDestination(destination);
 
                     CAssetTransfer transfer_owner(RestrictedNameToOwnerName(asset_name.get_str()), OWNER_ASSET_AMOUNT);
                     transfer_owner.ConstructTransaction(owner_asset_transfer_script);
+                    if (pqAssetsActive && fHasOwnerChange)
+                        tagAssetScript(owner_asset_transfer_script, ownerChangeProgram, ownerChangeVersion);
 
                     // Create the scripts for the reissued assets
                     CScript scriptReissueAsset = GetScriptForDestination(destination);
@@ -1294,8 +1374,12 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                         fHasRootChange = true;
                     }
 
-                    if (fHasRootChange && !IsValidDestinationString(root_change_address.get_str()))
-                        throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, root_change_address is not a valid Ravencoin address");
+                    CTxDestination rootChangeDestination;
+                    uint256 rootChangeProgram;
+                    int rootChangeVersion = 2;
+                    if (fHasRootChange)
+                        rootChangeDestination = decodeAssetChange(
+                            root_change_address.get_str(), "root_change_address", rootChangeProgram, rootChangeVersion);
 
                     CAmount nAmount = AmountFromValue(asset_quantity);
                     if (nAmount < QUALIFIER_ASSET_MIN_AMOUNT || nAmount > QUALIFIER_ASSET_MAX_AMOUNT)
@@ -1329,13 +1413,14 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     CScript root_asset_transfer_script;
                     if (isSubQualifier) {
                         if (fHasRootChange)
-                            root_asset_transfer_script = GetScriptForDestination(
-                                    DecodeDestination(root_change_address.get_str()));
+                            root_asset_transfer_script = GetScriptForDestination(rootChangeDestination);
                         else
                             root_asset_transfer_script = GetScriptForDestination(destination);
 
                         CAssetTransfer transfer_root(GetParentName(strAssetName), changeQty);
                         transfer_root.ConstructTransaction(root_asset_transfer_script);
+                        if (pqAssetsActive && fHasRootChange)
+                            tagAssetScript(root_asset_transfer_script, rootChangeProgram, rootChangeVersion);
                     }
 
                     // Create the CTxOut for each script we need to issue
@@ -1367,8 +1452,11 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     if (!addresses.isArray() || addresses.size() < 1 || addresses.size() > 10)
                         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, value for key address must be an array of size 1 to 10");
                     for (int i = 0; i < (int)addresses.size(); i++) {
-                        if (!IsValidDestinationString(addresses[i].get_str()))
+                        const CTxDestination tagDestination = DecodeDestination(addresses[i].get_str());
+                        if (!IsValidDestination(tagDestination))
                             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, supplied address is not a valid Ravencoin address");
+                        if (!IsSupportedNullAssetDestination(tagDestination))
+                            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, supplied address does not support asset tag data");
                     }
 
                     CAmount changeQty = COIN;
@@ -1388,7 +1476,8 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
                     // tagging
                     for (int i = 0; i < (int)addresses.size(); i++) {
-                        CScript tag_string_script = GetScriptForNullAssetDataDestination(DecodeDestination(addresses[i].get_str()));
+                        CTxDestination tag_dest = DecodeDestination(addresses[i].get_str());
+                        CScript tag_string_script = GetScriptForNullAssetDataDestination(tag_dest);
                         CNullAssetTxData tagString(strQualifier, tag_op);
                         tagString.ConstructTransaction(tag_string_script);
                         CTxOut out_tag(0, tag_string_script);
@@ -1412,8 +1501,11 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
                     if (!addresses.isArray() || addresses.size() < 1 || addresses.size() > 10)
                         throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, value for key address must be an array of size 1 to 10");
                     for (int i = 0; i < (int)addresses.size(); i++) {
-                        if (!IsValidDestinationString(addresses[i].get_str()))
+                        const CTxDestination freezeDestination = DecodeDestination(addresses[i].get_str());
+                        if (!IsValidDestination(freezeDestination))
                             throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, supplied address is not a valid Ravencoin address");
+                        if (!IsSupportedNullAssetDestination(freezeDestination))
+                            throw JSONRPCError(RPC_INVALID_PARAMETER, "Invalid parameter, supplied address does not support asset freeze data");
                     }
 
                     // owner change
@@ -1425,7 +1517,8 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
                     // freezing
                     for (int i = 0; i < (int)addresses.size(); i++) {
-                        CScript freeze_string_script = GetScriptForNullAssetDataDestination(DecodeDestination(addresses[i].get_str()));
+                        CTxDestination freeze_dest = DecodeDestination(addresses[i].get_str());
+                        CScript freeze_string_script = GetScriptForNullAssetDataDestination(freeze_dest);
                         CNullAssetTxData freezeString(strAssetName, freeze_op);
                         freezeString.ConstructTransaction(freeze_string_script);
                         CTxOut out_freeze(0, freeze_string_script);
@@ -1461,6 +1554,22 @@ UniValue createrawtransaction(const JSONRPCRequest& request)
 
                 } else {
                     throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid parameter, unknown output type: " + assetKey_));
+                }
+
+                if (pqAssetsActive) {
+                    for (size_t index = firstAssetOutput; index < rawTx.vout.size(); ++index) {
+                        CScript& outputScript = rawTx.vout[index].scriptPubKey;
+                        int type = 0;
+                        bool isOwner = false;
+                        if (!outputScript.IsAssetScript(type, isOwner))
+                            continue;
+                        uint256 existingProgram;
+                        if (!GetPQAssetProgram(outputScript, existingProgram))
+                            tagAssetScript(outputScript, assetProgram, assetHolderVersion);
+                        else if (!IsPQOnlyAssetScript(outputScript, existingProgram))
+                            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                                "Active PQ asset output must use the canonical PQ-only script");
+                    }
                 }
             } else {
                 throw JSONRPCError(RPC_INVALID_PARAMETER, std::string("Invalid parameter, Output must be of the type object"));
@@ -1522,9 +1631,10 @@ UniValue decoderawtransaction(const JSONRPCRequest& request)
             "           \"message\" : \"message\", (string optional) the message if one was sent\n"
             "           \"expire_time\" : n,      (numeric optional) the message epoch expiration time if one was set\n"
             "         \"addresses\" : [           (json array of string)\n"
-            "           \"12tvKAXCxZjSmdNbao16dKXC8tRWfcF5oc\"   (string) raven address\n"
+            "           \"12tvKAXCxZjSmdNbao16dKXC8tRWfcF5oc\"   (string) raven address. For a protected asset output, the holder: assetID|PQ address, or a P2AH address\n"
             "           ,...\n"
-            "         ]\n"
+            "         ],\n"
+            "         \"holder_id\" : \"id\"   (string, optional) For a protected asset output, the 20-byte holder ID that tag and freeze RPCs and snapshots use. It has no private key: never pay RVN to it\n"
             "       }\n"
             "     }\n"
             "     ,...\n"
@@ -1570,10 +1680,11 @@ UniValue decodescript(const JSONRPCRequest& request)
             "     \"expire_time\" : n,      (numeric optional ) the message epoch expiration time if one was set\n"
             "  \"reqSigs\": n,    (numeric) The required signatures\n"
             "  \"addresses\": [   (json array of string)\n"
-            "     \"address\"     (string) raven address\n"
+            "     \"address\"     (string) raven address. For a protected asset script, the holder: assetID|PQ address, or a P2AH address\n"
             "     ,...\n"
             "  ],\n"
-            "  \"p2sh\":\"address\",       (string) address of P2SH script wrapping this redeem script (not returned if the script is already a P2SH).\n"
+            "  \"holder_id\":\"id\",       (string, optional) For a protected asset script, the 20-byte holder ID that tag and freeze RPCs and snapshots use. It has no private key: never pay RVN to it\n"
+            "  \"p2sh\":\"address\",       (string) address of P2SH script wrapping this redeem script (not returned for a P2SH, an asset script, or a witness v2, v3 or v4 program).\n"
             "  \"(The following only appears if the script is an asset script)\n"
             "  \"asset_name\":\"name\",      (string) Name of the asset.\n"
             "  \"amount\":\"x.xx\",          (numeric) The amount of assets interacted with.\n"
@@ -1603,7 +1714,19 @@ UniValue decodescript(const JSONRPCRequest& request)
     UniValue type;
     type = find_value(r, "type");
 
-    if (type.isStr() && type.get_str() != "scripthash") {
+    const bool is_asset_type = type.isStr() &&
+        (type.get_str() == ASSET_TRANSFER_STRING ||
+         type.get_str() == ASSET_REISSUE_STRING ||
+         type.get_str() == ASSET_NEW_STRING ||
+         type.get_str() == "nullassetdata");
+    // Don't offer a P2SH for RIP-25 witness programs. Consensus refuses wrapped v4. Wrapped
+    // v2 and v3 are valid, but the wallet only spends them after importaddress with the p2sh
+    // flag, and they can't serve as anchors.
+    const bool is_native_rip25_type = type.isStr() &&
+        (type.get_str() == GetTxnOutputType(TX_WITNESS_V2_PQ_KEYHASH) ||
+         type.get_str() == GetTxnOutputType(TX_WITNESS_V3_PQ_SCRIPTHASH) ||
+         type.get_str() == GetTxnOutputType(TX_ASSET_AUTH));
+    if (type.isStr() && type.get_str() != "scripthash" && !is_asset_type && !is_native_rip25_type) {
         // P2SH cannot be wrapped in a P2SH. If this script is already a P2SH,
         // don't return the address for a P2SH of the P2SH.
         r.push_back(Pair("p2sh", EncodeDestination(CScriptID(script))));
@@ -1693,8 +1816,8 @@ static void TxInErrorToJSON(const CTxIn& txin, UniValue& vErrorsRet, const std::
     entry.push_back(Pair("txid", txin.prevout.hash.ToString()));
     entry.push_back(Pair("vout", (uint64_t)txin.prevout.n));
     UniValue witness(UniValue::VARR);
-    for (unsigned int i = 0; i < txin.scriptWitness.stack.size(); i++) {
-        witness.push_back(HexStr(txin.scriptWitness.stack[i].begin(), txin.scriptWitness.stack[i].end()));
+    for (const auto& element : txin.scriptWitness.stack) {
+        witness.push_back(HexStr(element.begin(), element.end()));
     }
     entry.push_back(Pair("witness", witness));
     entry.push_back(Pair("scriptSig", HexStr(txin.scriptSig.begin(), txin.scriptSig.end())));
@@ -1780,7 +1903,12 @@ UniValue combinerawtransaction(const JSONRPCRequest& request)
         // ... and merge in other signatures:
         for (const CMutableTransaction& txv : txVariants) {
             if (txv.vin.size() > i) {
-                sigdata = CombineSignatures(prevPubKey, TransactionSignatureChecker(&txConst, i, amount), sigdata, DataFromTransaction(txv, i));
+                sigdata = CombineSignatures(
+                    prevPubKey,
+                    TransactionSignatureChecker(
+                        &txConst, i, amount,
+                        GetParams().GetConsensus().pqSignatureContext),
+                    sigdata, DataFromTransaction(txv, i));
             }
         }
 
@@ -1817,7 +1945,8 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
             "         \"vout\":n,                  (numeric, required) The output number\n"
             "         \"scriptPubKey\": \"hex\",   (string, required) script key\n"
             "         \"redeemScript\": \"hex\",   (string, required for P2SH or P2WSH) redeem script\n"
-            "         \"amount\": value            (numeric, required) The amount spent\n"
+            "         \"assetAuthPreimage\": \"hex\", (string, required for P2AH) pay-to-asset-hash preimage\n"
+            "         \"amount\": value            (numeric, required for witness inputs not in the UTXO set) The amount spent\n"
             "       }\n"
             "       ,...\n"
             "    ]\n"
@@ -1943,11 +2072,27 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
                 }
                 Coin newcoin;
                 newcoin.out.scriptPubKey = scriptPubKey;
-                newcoin.out.nValue = 0;
+                // Without an amount keep what the UTXO set knows, not 0.
+                newcoin.out.nValue = coin.IsSpent() ? 0 : coin.out.nValue;
                 if (prevOut.exists("amount")) {
                     newcoin.out.nValue = AmountFromValue(find_value(prevOut, "amount"));
+                } else if (coin.IsSpent()) {
+                    // A v2 or v3 signature commits to the amount, so one over a
+                    // guessed amount can never spend the coin.
+                    int nWitnessVersion = 0;
+                    std::vector<unsigned char> witnessProgram;
+                    if (scriptPubKey.IsWitnessProgram(nWitnessVersion, witnessProgram) &&
+                        (nWitnessVersion == 2 || nWitnessVersion == 3)) {
+                        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                            strprintf("Missing amount in prevtxs for witness v%d input %s:%d, which is not in the UTXO set",
+                                      nWitnessVersion, txid.GetHex(), nOut));
+                    }
                 }
-                newcoin.nHeight = 1;
+                // Keep the chain height. A placeholder height of 1 made every
+                // supplied prevout look pre-activation, so the signer skipped
+                // the authorizer SIGHASH_ALL rule. An unknown prevout fails
+                // closed to the strict rule.
+                newcoin.nHeight = coin.IsSpent() ? MEMPOOL_HEIGHT : coin.nHeight;
                 view.AddCoin(out, std::move(newcoin), true);
             }
 
@@ -1968,6 +2113,30 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
                     tempKeystore.AddCScript(redeemScript);
                 }
             }
+
+            /** RVN START */
+            // if assetAuthPreimage given for a P2AH (pay-to-asset-hash) input, add it to the
+            // tempKeystore so the input's scriptSig can be filled with the preimage push
+            if (scriptPubKey.IsAssetAuthScript()) {
+                UniValue v = find_value(prevOut, "assetAuthPreimage");
+                if (!v.isNull()) {
+                    std::vector<unsigned char> preimageData(ParseHexV(v, "assetAuthPreimage"));
+                    CAssetAuthPreimage checkPreimage;
+                    std::string strStrictError;
+                    if (!AssetAuthPreimageStrictFromRaw(preimageData, checkPreimage, strStrictError))
+                        throw JSONRPCError(RPC_INVALID_PARAMETER,
+                            strprintf("assetAuthPreimage failed strict validation: %s", strStrictError));
+                    tempKeystore.AddAssetAuthPreimage(preimageData);
+#ifdef ENABLE_WALLET
+                    // When signing with the wallet, the preimage needs to be visible to the
+                    // wallet keystore as well (in-memory only; not persisted unless the user
+                    // calls addassetauthaddress)
+                    if (!fGivenKeys && pwallet)
+                        pwallet->LoadAssetAuthPreimage(preimageData);
+#endif
+                }
+            }
+            /** RVN END */
         }
     }
 
@@ -1996,12 +2165,36 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
 
     bool fHashSingle = ((nHashType & ~SIGHASH_ANYONECANPAY) == SIGHASH_SINGLE);
 
+    /** RVN START - F-08: an authorizer input of a post-activation P2AH spend
+     *  must sign with exact SIGHASH_ALL. Other inputs keep the requested
+     *  sighash. Enforce that here so the RPC does not return a transaction
+     *  consensus will reject. */
+    const CTransaction txSighash(mtx);
+    const bool fNeedsOwnerRules = AssetAuthSpendNeedsOwnerRules(txSighash, view, AreAssetAuthDeployed());
+    if (fNeedsOwnerRules && nHashType != SIGHASH_ALL) {
+        for (unsigned int i = 0; i < mtx.vin.size(); i++) {
+            if (IsAssetAuthAuthorizerCoin(view.AccessCoin(mtx.vin[i].prevout)))
+                throw JSONRPCError(RPC_INVALID_PARAMETER,
+                                   "P2AH (pay-to-asset-hash) authorizers require SIGHASH_ALL signatures");
+        }
+    }
+    if (nHashType != SIGHASH_ALL) {
+        std::vector<uint8_t> vAnchors;
+        if (MarkPQAnchorsNeedingSighashAll(txSighash, view, vAnchors))
+            throw JSONRPCError(RPC_INVALID_PARAMETER,
+                               "Anchors for assets held at a PQ script require SIGHASH_ALL signatures");
+    }
+    /** RVN END */
+
     // Script verification errors
     UniValue vErrors(UniValue::VARR);
 
     // Use CTransaction for the constant parts of the
     // transaction to avoid rehashing.
     const CTransaction txConst(mtx);
+    const unsigned int scriptVerifyFlags = STANDARD_SCRIPT_VERIFY_FLAGS |
+        (IsPQWitnessDiscountActive(chainActive.Tip(), GetParams().GetConsensus())
+             ? SCRIPT_VERIFY_PQ_HYBRID : SCRIPT_VERIFY_NONE);
     // Sign what we can:
     for (unsigned int i = 0; i < mtx.vin.size(); i++) {
         CTxIn& txin = mtx.vin[i];
@@ -2016,13 +2209,32 @@ UniValue signrawtransaction(const JSONRPCRequest& request)
         SignatureData sigdata;
         // Only sign SIGHASH_SINGLE if there's a corresponding output:
         if (!fHashSingle || (i < mtx.vout.size()))
-            ProduceSignature(MutableTransactionSignatureCreator(&keystore, &mtx, i, amount, nHashType), prevPubKey, sigdata);
-        sigdata = CombineSignatures(prevPubKey, TransactionSignatureChecker(&txConst, i, amount), sigdata, DataFromTransaction(mtx, i));
+            ProduceSignature(MutableTransactionSignatureCreator(
+                                 &keystore, &mtx, i, amount, nHashType,
+                                 GetParams().GetConsensus().pqSignatureContext),
+                             prevPubKey, sigdata);
+        sigdata = CombineSignatures(
+            prevPubKey,
+            TransactionSignatureChecker(
+                &txConst, i, amount,
+                GetParams().GetConsensus().pqSignatureContext),
+            sigdata, DataFromTransaction(mtx, i));
 
         UpdateTransaction(mtx, i, sigdata);
 
         ScriptError serror = SCRIPT_ERR_OK;
-        if (!VerifyScript(txin.scriptSig, prevPubKey, &txin.scriptWitness, STANDARD_SCRIPT_VERIFY_FLAGS, TransactionSignatureChecker(&txConst, i, amount), &serror)) {
+        unsigned int nCompleteFlags = scriptVerifyFlags;
+        if (fNeedsOwnerRules && IsAssetAuthAuthorizerCoin(coin))
+            nCompleteFlags |= SCRIPT_VERIFY_REQUIRE_SIGHASH_ALL;
+        if (prevPubKey.IsPayToAssetAuthHash())
+            nCompleteFlags |= SCRIPT_VERIFY_ASSETAUTH_V4;
+        if (!VerifyScript(
+                txin.scriptSig, prevPubKey, &txin.scriptWitness,
+                nCompleteFlags,
+                TransactionSignatureChecker(
+                    &txConst, i, amount,
+                    GetParams().GetConsensus().pqSignatureContext),
+                &serror)) {
             if (serror == SCRIPT_ERR_INVALID_STACK_OPERATION) {
                 // Unable to sign input and verification failed (possible attempt to partially sign).
                 TxInErrorToJSON(txin, vErrors, "Unable to sign input, invalid stack size (possibly missing key)");

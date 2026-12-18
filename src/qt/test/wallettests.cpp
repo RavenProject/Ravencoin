@@ -8,13 +8,16 @@
 #include "qt/sendcoinsdialog.h"
 #include "qt/sendcoinsentry.h"
 #include "qt/transactiontablemodel.h"
+#include "qt/transactionrecord.h"
 #include "qt/transactionview.h"
 #include "qt/walletmodel.h"
 #include "test/test_raven.h"
 #include "validation.h"
 #include "wallet/wallet.h"
+#include "wallet/coincontrol.h"
 #include "qt/overviewpage.h"
 #include "qt/receivecoinsdialog.h"
+#include "qt/assetsdialog.h"
 #include "qt/recentrequeststablemodel.h"
 #include "qt/receiverequestdialog.h"
 
@@ -149,6 +152,10 @@ void BumpFee(TransactionView& view, const uint256& txid, bool expectDisabled, st
 //     src/qt/test/test_raven-qt -platform cocoa    # macOS
 void TestGUI()
 {
+    // QCOMPARE binds by reference; copy the in-class constant so it is not odr-used.
+    const int recommendedConfirmations = TransactionRecord::RecommendedNumConfirmations;
+    QCOMPARE(recommendedConfirmations, 60);
+
     // Set up wallet and chain with 105 blocks (5 mature blocks for spending).
     TestChain100Setup test;
     for (int i = 0; i < 5; ++i) {
@@ -175,6 +182,20 @@ void TestGUI()
     WalletModel walletModel(platformStyle.get(), &wallet, &optionsModel);
     sendCoinsDialog.setModel(&walletModel);
     transactionView.setModel(&walletModel);
+
+    // Use available balance fills the amount and enables fee subtraction.
+    QVBoxLayout* entries = sendCoinsDialog.findChild<QVBoxLayout*>("entries");
+    SendCoinsEntry* entry = qobject_cast<SendCoinsEntry*>(entries->itemAt(0)->widget());
+    QPushButton* useAvailableBalanceButton = entry->findChild<QPushButton*>("useAvailableBalanceButton");
+    QCheckBox* subtractFeeFromAmount = entry->findChild<QCheckBox*>("checkboxSubtractFeeFromAmount");
+    RavenAmountField* payAmount = entry->findChild<RavenAmountField*>("payAmount");
+    QVERIFY(useAvailableBalanceButton);
+    QVERIFY(subtractFeeFromAmount);
+    QVERIFY(payAmount);
+    useAvailableBalanceButton->click();
+    QCOMPARE(payAmount->value(), walletModel.getBalance());
+    QVERIFY(subtractFeeFromAmount->isChecked());
+    entry->clear();
 
     // Send two transactions, and verify they are added to transaction list.
     TransactionTableModel* transactionTableModel = walletModel.getTransactionTableModel();
@@ -262,4 +283,31 @@ void TestGUI()
 void WalletTests::walletTests()
 {
     TestGUI();
+}
+
+void WalletTests::protectedAssetChangeField()
+{
+    TestingSetup test;
+    std::unique_ptr<const PlatformStyle> platformStyle(PlatformStyle::instantiate("other"));
+    AssetsDialog dialog(platformStyle.get());
+    QValidatedLineEdit* field = dialog.findChild<QValidatedLineEdit*>("lineEditProtectedAssetChange");
+    QLabel* label = dialog.findChild<QLabel*>("labelProtectedAssetChange");
+    QVERIFY2(field != nullptr, "The asset transfer dialog must expose protected asset change");
+    QVERIFY(label != nullptr);
+    QVERIFY(!field->isHidden());
+    QVERIFY(!field->isEnabled());
+
+    CCoinControl ctrl;
+    ctrl.assetDestChange = CKeyID();
+    ctrl.pqAssetChangeProgram = uint256S("01");
+    QVERIFY(dialog.applyProtectedAssetChange(ctrl));
+    QVERIFY(!IsValidDestination(ctrl.assetDestChange));
+    QVERIFY(!ctrl.pqAssetChangeProgram);
+
+    field->setText("not-a-protected-asset-destination");
+    QString error;
+    QVERIFY(!dialog.applyProtectedAssetChange(ctrl, &error));
+    QVERIFY(error.contains("canonical PQ-only"));
+    QVERIFY(!IsValidDestination(ctrl.assetDestChange));
+    QVERIFY(!ctrl.pqAssetChangeProgram);
 }

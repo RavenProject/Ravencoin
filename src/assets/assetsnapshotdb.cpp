@@ -5,6 +5,10 @@
 #include "assetsnapshotdb.h"
 #include "validation.h"
 #include "base58.h"
+#include "assets/assets.h"
+#include "coins.h"
+#include "txdb.h"
+#include "wallet/wallet.h"
 
 #include <boost/algorithm/string.hpp>
 #include <boost/thread.hpp>
@@ -33,6 +37,67 @@ CAssetSnapshotDBEntry::CAssetSnapshotDBEntry(
 }
 
 CAssetSnapshotDB::CAssetSnapshotDB(size_t nCacheSize, bool fMemory, bool fWipe) : CDBWrapper(GetDataDir() / "rewards" / "assetsnapshot", nCacheSize, fMemory, fWipe) {
+}
+
+/**
+ * A snapshot lists holders by 20-byte ID. Only the coins at the snapshot height
+ * say what an ID is: a classical holder's coin pays its P2PKH, a protected
+ * holder's coin carries its program, and later those coins can be gone. The
+ * holder is judged by the coins of this asset alone, which it had to receive to
+ * be listed. Anyone can create other coins at a program, for example RVN at the
+ * same program under another witness version, and nobody can spend what that form
+ * would be paid. An ID showing two forms, or none, is therefore marked unproven.
+ */
+static bool GetHolderForms(const std::string& p_assetName,
+                           const std::set<std::pair<std::string, CAmount>>& p_owners,
+                           std::map<std::string, CSnapshotHolderForm>& p_forms)
+{
+    //  nVersion 0 stands for a classical coin while collecting
+    std::map<std::string, CSnapshotHolderForm> seen;
+
+    std::unique_ptr<CCoinsViewCursor> pcursor(pcoinsdbview->Cursor());
+    for (; pcursor->Valid(); pcursor->Next()) {
+        COutPoint key;
+        Coin coin;
+        if (!pcursor->GetKey(key) || !pcursor->GetValue(coin))
+            return false;
+        if (!coin.IsAsset())
+            continue;
+
+        //  GetAssetData fills in the name of a new restricted or qualifier asset but returns false for it
+        CAssetOutputEntry data;
+        GetAssetData(coin.out.scriptPubKey, data);
+        if (data.assetName != p_assetName)
+            continue;
+
+        const CScript& script = coin.out.scriptPubKey;
+        CSnapshotHolderForm form;
+        uint256 program;
+        int nVersion = 0;
+        if (script[0] == OP_DUP) {
+            form = CSnapshotHolderForm(0, uint256());
+        } else if (IsPQOnlyAssetScript(script, program) && GetPQAssetProgramVersion(script, program, nVersion)) {
+            form = CSnapshotHolderForm(nVersion, program);
+        }
+
+        const std::string holder = EncodeDestination(data.destination);
+        auto found = seen.find(holder);
+        if (found == seen.end())
+            seen.emplace(holder, form);
+        else if (found->second.nVersion != form.nVersion || found->second.program != form.program)
+            found->second = CSnapshotHolderForm();
+    }
+
+    p_forms.clear();
+    for (auto const & currPair : p_owners) {
+        auto found = seen.find(currPair.first);
+        if (found == seen.end()) {
+            p_forms.emplace(currPair.first, CSnapshotHolderForm());
+        } else if (found->second.nVersion != 0) {
+            p_forms.emplace(currPair.first, found->second);
+        }
+    }
+    return true;
 }
 
 bool CAssetSnapshotDB::AddAssetOwnershipSnapshot(
@@ -100,6 +165,12 @@ bool CAssetSnapshotDB::AddAssetOwnershipSnapshot(
 
     //  Write the snapshot to the database. We don't care if we overwrite, because it should be identical.
     CAssetSnapshotDBEntry snapshotEntry(p_assetName, p_height, ownersAndAmounts);
+
+    //  AssetAddressDir flushed the state, so the coins on disk are those of this block
+    if (!GetHolderForms(p_assetName, ownersAndAmounts, snapshotEntry.holderForms)) {
+        LogPrint(BCLog::REWARDS, "AddAssetOwnershipSnapshot: Failed to read the coins of the holders of '%s'.\n", p_assetName.c_str());
+        return false;
+    }
 
     if (Write(std::make_pair(SNAPSHOTCHECK_FLAG, snapshotEntry.heightAndName), snapshotEntry)) {
         LogPrint(BCLog::REWARDS, "AddAssetOwnershipSnapshot: Successfully added snapshot for '%s' at height %d (ownerCount = %d).\n",

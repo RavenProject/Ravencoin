@@ -92,6 +92,12 @@ public:
 
     bool AddressDir(std::vector<std::pair<std::string, CAmount> >& vecAssetAmount, int& totalEntries, const bool& fGetTotal, const std::string& address, const size_t count, const long start);
     bool AssetAddressDir(std::vector<std::pair<std::string, CAmount> >& vecAddressAmount, int& totalEntries, const bool& fGetTotal, const std::string& assetName, const size_t count, const long start);
+
+    //! A synced marker set before a dump and cleared only when the dump's tip commits.
+    bool MarkAssetDumpOpen();
+    bool IsAssetDumpOpen() const;
+    bool ReadAssetDumpTip(uint256& tip) const;
+    bool WriteAssetDumpTip(const uint256& tip);
 };
 
 

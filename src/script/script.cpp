@@ -228,21 +228,20 @@ bool CScript::IsPayToScriptHash() const
 }
 
 /** RVN START */
-bool CScript::IsAssetScript() const
+bool CScript::IsAssetScript(bool includeMineable) const
 {
     int nType = 0;
     bool isOwner = false;
-    int start = 0;
-    return IsAssetScript(nType, isOwner, start);
+    return IsAssetScript(nType, isOwner, includeMineable);
 }
 
-bool CScript::IsAssetScript(int& nType, bool& isOwner) const
+bool CScript::IsAssetScript(int& nType, bool& isOwner, bool includeMineable) const
 {
     int start = 0;
-    return IsAssetScript(nType, isOwner, start);
+    return IsAssetScript(nType, isOwner, start, includeMineable);
 }
 
-bool CScript::IsAssetScript(int& nType, bool& fIsOwner, int& nStartingIndex) const
+bool CScript::IsAssetScript(int& nType, bool& fIsOwner, int& nStartingIndex, bool includeMineable) const
 {
     if (this->size() > 31) {
         if ((*this)[25] == OP_RVN_ASSET) { // OP_RVN_ASSET is always in the 25 index of the script if it exists
@@ -273,6 +272,12 @@ bool CScript::IsAssetScript(int& nType, bool& fIsOwner, int& nStartingIndex) con
                     return true;
                 } else if ((*this)[index] == RVN_R) {
                     nType = TX_REISSUE_ASSET;
+                    return true;
+                } else if (includeMineable && (*this)[index] == RVN_M) {
+                    nType = TX_ISSUE_MINEABLE;
+                    return true;
+                } else if (includeMineable && (*this)[index] == RVN_E) {
+                    nType = TX_REISSUE_MINEABLE;
                     return true;
                 }
             }
@@ -313,6 +318,26 @@ bool CScript::IsReissueAsset() const
     return false;
 }
 
+bool CScript::IsIssueMineableAsset() const
+{
+    int nType = 0;
+    bool fIsOwner = false;
+    if (IsAssetScript(nType, fIsOwner))
+        return nType == TX_ISSUE_MINEABLE;
+
+    return false;
+}
+
+bool CScript::IsReissueMineableAsset() const
+{
+    int nType = 0;
+    bool fIsOwner = false;
+    if (IsAssetScript(nType, fIsOwner))
+        return nType == TX_REISSUE_MINEABLE;
+
+    return false;
+}
+
 bool CScript::IsTransferAsset() const
 {
     int nType = 0;
@@ -328,11 +353,33 @@ bool CScript::IsNullAsset() const
     return IsNullAssetTxDataScript() || IsNullGlobalRestrictionAssetTxDataScript() || IsNullAssetVerifierTxDataScript();
 }
 
+bool CScript::IsNullAsset(bool fTypedNullAssetData) const
+{
+    return IsNullAssetTxDataScript(fTypedNullAssetData) || IsNullGlobalRestrictionAssetTxDataScript() || IsNullAssetVerifierTxDataScript();
+}
+
 bool CScript::IsNullAssetTxDataScript() const
 {
+    // Legacy P2PKH/P2SH form: OP_RVN_ASSET push20(hash). This is the only
+    // form Core 4.8.x interprets, so it stays the default classification.
     return (this->size() > 23 &&
             (*this)[0] == OP_RVN_ASSET &&
             (*this)[1] == 0x14);
+}
+
+bool CScript::IsTypedNullAssetTxDataScript() const
+{
+    // Typed forms: OP_RVN_ASSET push21(type || hash160) and, for 32-byte
+    // P2AH identities, OP_RVN_ASSET push33(type || hash256). Core 4.8.x relays
+    // and mines them as opaque TX_RESTRICTED_ASSET_DATA outputs, so they carry
+    // meaning only where the caller holds an active P2AH deployment.
+    return ((this->size() > 23 && (*this)[0] == OP_RVN_ASSET && (*this)[1] == 0x15) ||
+            (this->size() > 35 && (*this)[0] == OP_RVN_ASSET && (*this)[1] == 0x21));
+}
+
+bool CScript::IsNullAssetTxDataScript(bool fTypedNullAssetData) const
+{
+    return IsNullAssetTxDataScript() || (fTypedNullAssetData && IsTypedNullAssetTxDataScript());
 }
 
 bool CScript::IsNullGlobalRestrictionAssetTxDataScript() const
@@ -352,6 +399,36 @@ bool CScript::IsNullAssetVerifierTxDataScript() const
             (*this)[0] == OP_RVN_ASSET &&
             (*this)[1] == OP_RESERVED &&
             (*this)[2] != OP_RESERVED);
+}
+
+bool CScript::IsPayToAssetAuthHash() const
+{
+    // RIP-25 pay-to-asset-hash (P2AH): native witness version 4,
+    // OP_4 <32-byte SHA256 of the canonical CAssetAuthPreimage>.
+    return (this->size() == 34 &&
+            (*this)[0] == OP_4 &&
+            (*this)[1] == 0x20);
+}
+
+bool CScript::IsAssetAuthScript() const
+{
+    // Native P2AH outputs hold RVN. Assets held by a P2AH use the protected
+    // form recognized by IsP2AHHeldAssetScript().
+    return IsPayToAssetAuthHash();
+}
+
+bool CScript::IsP2AHHeldAssetScript() const
+{
+    // RIP-25 protected asset output held by a P2AH:
+    // OP_1 OP_4 <Hash160(authhash)> OP_DROP OP_DROP OP_RVN_ASSET <payload> <authhash32>.
+    // Spent with the P2AH preimage as the only scriptSig push.
+    return (this->size() > 25 &&
+            (*this)[0] == OP_1 &&
+            (*this)[1] == OP_4 &&
+            (*this)[2] == 0x14 &&
+            (*this)[23] == OP_DROP &&
+            (*this)[24] == OP_DROP &&
+            (*this)[25] == OP_RVN_ASSET);
 }
 /** RVN END */
 
@@ -424,11 +501,13 @@ bool CScript::IsPushOnly() const
 std::string CScriptWitness::ToString() const
 {
     std::string ret = "CScriptWitness(";
-    for (unsigned int i = 0; i < stack.size(); i++) {
-        if (i) {
+    bool first = true;
+    for (const auto& element : stack) {
+        if (!first) {
             ret += ", ";
         }
-        ret += HexStr(stack[i]);
+        ret += HexStr(element);
+        first = false;
     }
     return ret + ")";
 }
@@ -593,5 +672,4 @@ bool AmountFromReissueScript(const CScript& scriptPubKey, CAmount& nAmount)
     return true;
 }
 //!--------------------------------------------------------------------------------------------------------------------------!//
-
 

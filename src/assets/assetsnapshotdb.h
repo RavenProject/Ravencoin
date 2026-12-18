@@ -5,10 +5,35 @@
 #ifndef ASSETSNAPSHOTDB_H
 #define ASSETSNAPSHOTDB_H
 
+#include <map>
 #include <set>
 
 #include <dbwrapper.h>
 #include "amount.h"
+#include "uint256.h"
+
+//  The form a holder's coins of the asset had when the snapshot was taken
+class CSnapshotHolderForm
+{
+public:
+    //  The holder's coins don't show one form it can be paid at, so it isn't paid
+    static const int UNPROVEN = -1;
+
+    int nVersion;       //!< 2 PQ key, 3 PQ script, 4 P2AH, or UNPROVEN
+    uint256 program;
+
+    CSnapshotHolderForm() : nVersion(UNPROVEN) {}
+    CSnapshotHolderForm(int p_nVersion, const uint256& p_program) : nVersion(p_nVersion), program(p_program) {}
+
+    ADD_SERIALIZE_METHODS;
+
+    template<typename Stream, typename Operation>
+    inline void SerializationOp(Stream &s, Operation ser_action)
+    {
+        READWRITE(nVersion);
+        READWRITE(program);
+    }
+};
 
 class CAssetSnapshotDBEntry
 {
@@ -16,6 +41,10 @@ public:
     int height;
     std::string assetName;
     std::set<std::pair<std::string, CAmount>> ownersAndAmounts;
+
+    //  Owners held in anything but a classical P2PKH coin. An owner listed in
+    //  ownersAndAmounts and not here held only classical coins, so its address is real.
+    std::map<std::string, CSnapshotHolderForm> holderForms;
 
     //  Used as the DB key for the snapshot
     std::string heightAndName;
@@ -31,6 +60,7 @@ public:
         height = 0;
         assetName = "";
         ownersAndAmounts.clear();
+        holderForms.clear();
 
         heightAndName = "";
     }
@@ -50,6 +80,7 @@ public:
         READWRITE(assetName);
         READWRITE(ownersAndAmounts);
         READWRITE(heightAndName);
+        READWRITE(holderForms);
     }
 };
 
