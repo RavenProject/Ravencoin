@@ -282,7 +282,7 @@ bool CAssetsDB::AddressDir(std::vector<std::pair<std::string, CAmount> >& vecAss
             pcursor->Next();
         }
         skip = table_size + start;
-        pcursor->SeekToFirst();
+        pcursor->Seek(std::make_pair(ADDRESS_ASSET_QUANTITY_FLAG, std::make_pair(address, std::string())));
     }
 
 
@@ -355,7 +355,7 @@ bool CAssetsDB::AssetAddressDir(std::vector<std::pair<std::string, CAmount> >& v
             pcursor->Next();
         }
         skip = table_size + start;
-        pcursor->SeekToFirst();
+        pcursor->Seek(std::make_pair(ASSET_ADDRESS_QUANTITY_FLAG, std::make_pair(assetName, std::string())));
     }
 
     size_t loaded = 0;
