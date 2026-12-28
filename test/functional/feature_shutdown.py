@@ -4,15 +4,12 @@
 # Distributed under the MIT software license, see the accompanying
 # file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
-"""Test ravend shutdown."""
+"""Test that shutdown delivers the stop reply and an active longpoll reply."""
 
-from threading import Thread
+from concurrent.futures import ThreadPoolExecutor
 from test_framework.test_framework import RavenTestFramework
 from test_framework.util import assert_equal, get_rpc_proxy, wait_until
 
-def test_long_call(node):
-    block = node.waitfornewblock(5000)
-    assert_equal(block['height'], 0)
 
 class ShutdownTest(RavenTestFramework):
 
@@ -20,17 +17,36 @@ class ShutdownTest(RavenTestFramework):
         self.setup_clean_chain = True
         self.num_nodes = 1
 
+    def add_options(self, parser):
+        parser.add_option("--shutdown-delay", type="int", default=None,
+                          help="Run just one stop variant (milliseconds; 0 for no argument)")
+
+    def check_shutdown(self, delay):
+        node = self.nodes[0]
+        tip = node.getbestblockhash()
+        height = node.getblockcount()
+        longpoll = get_rpc_proxy(node.url, 0, timeout=15, coverage_dir=node.coverage_dir)
+        longpoll.getblockcount()
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(longpoll.waitfornewblock, 5000)
+            wait_until(lambda: any(command['method'] == 'waitfornewblock'
+                                   for command in node.getrpcinfo()['active_commands']),
+                       timeout=10, err_msg="wait for active waitfornewblock")
+            self.log.info("Testing stop with delay %d ms", delay)
+            result = node.stop(delay) if delay else node.stop()
+            assert_equal(result, "Raven server stopping")
+            # Propagate background RPC exceptions instead of letting a thread
+            # traceback pass unnoticed; check the full returned chain tip.
+            assert_equal(future.result(timeout=10), {'hash': tip, 'height': height})
+            node.wait_until_stopped()
+
     def run_test(self):
-        node = get_rpc_proxy(self.nodes[0].url, 1, timeout=600, coverage_dir=self.nodes[0].coverage_dir)
-        # Force connection establishment by executing a dummy command.
-        node.getblockcount()
-        Thread(target=test_long_call, args=(node,)).start()
-        # Wait until the server is executing the above `waitfornewblock`.
-        wait_until(lambda: len(self.nodes[0].getrpcinfo()['active_commands']) == 2, err_msg="wait until getrpcinfo active commands")
-        # Wait 1 second after requesting shutdown but not before the `stop` call
-        # finishes. This is to ensure event loop waits for current connections
-        # to close.
-        self.stop_node(0) #, wait=1000)
+        delays = [0, 1000] if self.options.shutdown_delay is None else [self.options.shutdown_delay]
+        for i, delay in enumerate(delays):
+            if i:
+                self.start_node(0)
+            self.check_shutdown(delay)
+
 
 if __name__ == '__main__':
     ShutdownTest().main()

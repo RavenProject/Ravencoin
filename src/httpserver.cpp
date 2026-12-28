@@ -167,6 +167,8 @@ struct HTTPPathHandler
 
 //! libevent event loop
 static struct event_base* eventBase = nullptr;
+//! Keep dispatch alive while workers may still enqueue replies, even after unbinding listeners.
+static raii_event eventKeepAlive;
 //! HTTP server
 struct evhttp* eventHTTP = nullptr;
 //! List of subnets to allow RPC connections from
@@ -444,6 +446,19 @@ std::future<bool> threadResult;
 bool StartHTTPServer()
 {
     LogPrint(BCLog::HTTP, "Starting HTTP server\n");
+    // An in-flight HTTP request may have no pending libevent I/O events.
+    // Keep dispatch alive until all workers have handed their replies back.
+    // A persistent no-op timer also works with libevent versions lacking
+    // EVLOOP_NO_EXIT_ON_EMPTY. Its period is not a shutdown delay.
+    eventKeepAlive = obtain_event(eventBase, -1, EV_PERSIST,
+        [](evutil_socket_t, short, void*) {}, nullptr);
+    struct timeval keepAliveInterval = {3600, 0};
+    if (!eventKeepAlive || event_add(eventKeepAlive.get(), &keepAliveInterval) != 0) {
+        LogPrintf("Unable to initialize HTTP event loop keepalive\n");
+        eventKeepAlive.reset();
+        return false;
+    }
+
     int rpcThreads = std::max((long)gArgs.GetArg("-rpcthreads", DEFAULT_HTTP_THREADS), 1L);
     LogPrintf("HTTP: starting %d worker threads\n", rpcThreads);
     std::packaged_task<bool(event_base*, evhttp*)> task(ThreadHTTP);
@@ -479,22 +494,21 @@ void StopHTTPServer()
         LogPrint(BCLog::HTTP, "Waiting for HTTP worker threads to exit\n");
         workQueue->WaitExit();
     }
-    if (eventBase) {
+    if (eventBase && threadHTTP.joinable()) {
         LogPrint(BCLog::HTTP, "Waiting for HTTP event thread to exit\n");
-        // Exit the event loop as soon as there are no active events.
-        event_base_loopexit(eventBase, nullptr);
-        // Give event loop a few seconds to exit (to send back last RPC responses), then break it
-        // Before this was solved with event_base_loopexit, but that didn't work as expected in
-        // at least libevent 2.0.21 and always introduced a delay. In libevent
-        // master that appears to be solved, so in the future that solution
-        // could be used again (if desirable).
-        // (see discussion in https://github.com/bitcoin/bitcoin/pull/6990)
+        // Workers have all queued their replies. Remove the keepalive and let
+        // dispatch drain pending I/O naturally. Immediate loopexit can exit
+        // after reply callbacks but before the socket writes have completed.
+        if (eventKeepAlive)
+            event_del(eventKeepAlive.get());
+        // Retain the existing bounded fallback for idle or slow clients.
         if (threadResult.valid() && threadResult.wait_for(std::chrono::milliseconds(2000)) == std::future_status::timeout) {
             LogPrintf("HTTP event loop did not exit within allotted time, sending loopbreak\n");
             event_base_loopbreak(eventBase);
         }
         threadHTTP.join();
     }
+    eventKeepAlive.reset();
     if (eventHTTP) {
         evhttp_free(eventHTTP);
         eventHTTP = nullptr;
