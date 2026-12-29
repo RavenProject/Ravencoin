@@ -195,12 +195,6 @@ bool CCryptoKeyStore::Unlock(const CKeyingMaterial& vMasterKeyIn)
             if (fDecryptionThoroughlyChecked)
                 break;
         }
-        if (vchCryptedBip39Words.size() || vchCryptedBip39Passphrase.size() || vchCryptedBip39VchSeed.size()) {
-            if (!DecryptBip39(vMasterKeyIn)) {
-                LogPrintf("Failed to decrypt bip 39 data");
-                assert(false);
-            }
-        }
         if (keyPass && keyFail)
         {
             LogPrintf("The wallet is probably corrupted: Some keys decrypt but not all.\n");
@@ -208,6 +202,14 @@ bool CCryptoKeyStore::Unlock(const CKeyingMaterial& vMasterKeyIn)
         }
         if (keyFail || !keyPass)
             return false;
+        // Only decrypt BIP39 data after the candidate master key has been
+        // validated against an encrypted private key.
+        if (vchCryptedBip39Words.size() || vchCryptedBip39Passphrase.size() || vchCryptedBip39VchSeed.size()) {
+            if (!DecryptBip39(vMasterKeyIn)) {
+                LogPrintf("Failed to decrypt bip 39 data");
+                assert(false);
+            }
+        }
         vMasterKey = vMasterKeyIn;
         fDecryptionThoroughlyChecked = true;
     }
