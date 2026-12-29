@@ -132,4 +132,88 @@ BOOST_FIXTURE_TEST_SUITE(wallet_crypto, BasicTestingSetup)
         }
     }
 
+
+    // In-memory test data only: no wallet.dat, network, or real seed material.
+    class UnlockTestKeyStore : public CCryptoKeyStore
+    {
+    public:
+        using CCryptoKeyStore::EncryptKeys;
+        using CCryptoKeyStore::EncryptBip39;
+        using CCryptoKeyStore::Unlock;
+    };
+
+    static void CheckRejectedMasterKey(const CKeyingMaterial& candidate)
+    {
+        UnlockTestKeyStore store;
+        CKeyingMaterial master(WALLET_CRYPTO_KEY_SIZE, 0x11);
+        std::vector<unsigned char> secret(32, 0x01);
+        CKey key;
+        key.Set(secret.begin(), secret.end(), true);
+        BOOST_REQUIRE(key.IsValid());
+        const CPubKey pubkey = key.GetPubKey();
+
+        const uint256 wordsHash;
+        const std::vector<unsigned char> words{'t', 'e', 's', 't'};
+        const std::vector<unsigned char> passphrase{'d', 'u', 'm', 'm', 'y'};
+        const std::vector<unsigned char> seed(64, 0x42);
+        BOOST_REQUIRE(store.AddKeyPubKey(key, pubkey));
+        BOOST_REQUIRE(store.AddWords(wordsHash, words));
+        BOOST_REQUIRE(store.AddPassphrase(passphrase));
+        BOOST_REQUIRE(store.AddVchSeed(seed));
+        BOOST_REQUIRE(store.EncryptKeys(master));
+        BOOST_REQUIRE(store.EncryptBip39(master));
+        BOOST_REQUIRE(store.Lock());
+        BOOST_REQUIRE(store.IsLocked());
+
+        // A known-good unlock and re-lock establish that the fixture is
+        // internally consistent before exercising the rejection path.
+        BOOST_REQUIRE(store.Unlock(master));
+        CKey restored;
+        BOOST_REQUIRE(store.GetKey(pubkey.GetID(), restored));
+        BOOST_REQUIRE(restored.GetPubKey() == pubkey);
+        BOOST_REQUIRE(store.Lock());
+
+        uint256 beforeHash, afterHash;
+        std::vector<unsigned char> beforeWords, beforePassphrase, beforeSeed;
+        std::vector<unsigned char> afterWords, afterPassphrase, afterSeed;
+        store.GetBip39Data(beforeHash, beforeWords, beforePassphrase, beforeSeed);
+
+        unsigned notifications = 0;
+        auto connection = store.NotifyStatusChanged.connect([&notifications](CCryptoKeyStore*) {
+            ++notifications;
+        });
+
+        BOOST_CHECK(!store.Unlock(candidate));
+        BOOST_CHECK(store.IsLocked());
+        BOOST_CHECK_EQUAL(notifications, 0U);
+        BOOST_CHECK(!store.GetKey(pubkey.GetID(), restored));
+        store.GetBip39Data(afterHash, afterWords, afterPassphrase, afterSeed);
+        BOOST_CHECK(beforeHash == afterHash);
+        BOOST_CHECK(beforeWords == afterWords);
+        BOOST_CHECK(beforePassphrase == afterPassphrase);
+        BOOST_CHECK(beforeSeed == afterSeed);
+
+        // A rejected candidate must not prevent a subsequent correct unlock.
+        BOOST_REQUIRE(store.Unlock(master));
+        BOOST_CHECK_EQUAL(notifications, 1U);
+        BOOST_REQUIRE(store.GetKey(pubkey.GetID(), restored));
+        BOOST_CHECK(restored.GetPubKey() == pubkey);
+        store.GetBip39Data(afterHash, afterWords, afterPassphrase, afterSeed);
+        BOOST_CHECK(afterHash == wordsHash);
+        BOOST_CHECK(afterWords == words);
+        BOOST_CHECK(afterPassphrase == passphrase);
+        BOOST_CHECK(afterSeed == seed);
+        connection.disconnect();
+    }
+
+    BOOST_AUTO_TEST_CASE(unlock_rejects_invalid_master_key_size)
+    {
+        CheckRejectedMasterKey(CKeyingMaterial(WALLET_CRYPTO_KEY_SIZE - 1, 0x22));
+    }
+
+    BOOST_AUTO_TEST_CASE(unlock_rejects_wrong_master_key)
+    {
+        CheckRejectedMasterKey(CKeyingMaterial(WALLET_CRYPTO_KEY_SIZE, 0x22));
+    }
+
 BOOST_AUTO_TEST_SUITE_END()
