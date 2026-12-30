@@ -29,6 +29,7 @@ class P2PLeakTxTest(RavenTestFramework):
         connections = [NodeConn('127.0.0.1', p2p_port(0), self.nodes[0], self.inbound_peer)]
         self.inbound_peer.add_connection(connections[0])
         NetworkThread().start() # Start up network handling in another thread
+        self.inbound_peer.wait_for_verack()
 
 
         max_repeats = 48
