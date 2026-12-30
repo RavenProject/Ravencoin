@@ -1601,15 +1601,18 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
 
                     // Read for fAssetIndex to make sure that we only load asset address balances if it if true
                     pblocktree->ReadFlag("assetindex", fAssetIndex);
-                    // Need to load assets before we verify the database
-                    if (!passetsdb->LoadAssets()) {
-                        strLoadError = _("Failed to load Assets Database");
-                        break;
-                    }
+                    // A chainstate-only rebuild will recreate the derived asset databases
+                    // after checking the block index, so do not load their stale state.
+                    if (fReset || !fReindexChainState) {
+                        if (!passetsdb->LoadAssets()) {
+                            strLoadError = _("Failed to load Assets Database");
+                            break;
+                        }
 
-                    if (!passetsdb->ReadReissuedMempoolState())
-                        LogPrintf(
-                                "Database failed to load last Reissued Mempool State. Will have to start from empty state");
+                        if (!passetsdb->ReadReissuedMempoolState())
+                            LogPrintf(
+                                    "Database failed to load last Reissued Mempool State. Will have to start from empty state");
+                    }
 
                     LogPrintf("Successfully loaded assets from database.\nCache of assets size: %d\n",
                               passetsCache->Size());
@@ -1690,6 +1693,30 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
 
                 // At this point we're either in reindex or we've loaded a useful
                 // block tree into mapBlockIndex!
+
+                // Replaying blocks from an empty UTXO database also requires empty
+                // chain-derived asset state. Keep the block index and block files,
+                // and perform this only after the block-index compatibility checks.
+                if (fReindexChainState && !fReset) {
+                    if (fHavePruned) {
+                        return InitError(_("Chainstate reindex requires all block data. Please use -reindex to redownload pruned blocks."));
+                    }
+                    if (fRequestShutdown) break;
+
+                    delete prestricteddb;
+                    prestricteddb = nullptr;
+                    delete passetsdb;
+                    passetsdb = nullptr;
+                    passetsdb = new CAssetsDB(nBlockTreeDBCache, false, true);
+                    prestricteddb = new CRestrictedDB(nBlockTreeDBCache, false, true);
+                    // The asset caches above are new and were deliberately not loaded.
+                    if (!passetsdb->LoadAssets()) {
+                        strLoadError = _("Failed to load Assets Database");
+                        break;
+                    }
+                    // Clear the in-memory reissuance tracking from any previous attempt.
+                    passetsdb->ReadReissuedMempoolState();
+                }
 
                 pcoinsdbview = new CCoinsViewDB(nCoinDBCache, false, fReset || fReindexChainState);
                 pcoinscatcher = new CCoinsViewErrorCatcher(pcoinsdbview);
