@@ -730,7 +730,7 @@ void CleanupBlockRevFiles()
     }
 }
 
-void ThreadImport(std::vector<fs::path> vImportFiles)
+void ThreadImport(std::vector<fs::path> vImportFiles, bool fChainstateAssetRebuild)
 {
     const CChainParams& chainparams = GetParams();
     RenameThread("raven-loadblk");
@@ -789,6 +789,25 @@ void ThreadImport(std::vector<fs::path> vImportFiles)
     if (!ActivateBestChain(state, chainparams)) {
         LogPrintf("Failed to connect best block");
         StartShutdown();
+    } else if (fChainstateAssetRebuild && !ShutdownRequested()) {
+        // ActivateBestChain can also return early on shutdown. Leave the marker
+        // in place until replay has finished and all rebuilt databases are durable.
+        LOCK(cs_main);
+        if (!ShutdownRequested()) {
+            try {
+                if (!chainActive.Tip() || !FlushStateToDisk(state) ||
+                    !pcoinsdbview->Sync() || !passetsdb->Sync() || !prestricteddb->Sync() ||
+                    !pblocktree->WriteFlag("chainstate_asset_rebuild", false) || !pblocktree->Sync()) {
+                    LogPrintf("Failed to finalize chainstate asset rebuild; recovery remains required\n");
+                    StartShutdown();
+                } else {
+                    LogPrintf("Chainstate asset rebuild completed and synchronized\n");
+                }
+            } catch (const std::exception& e) {
+                LogPrintf("Failed to finalize chainstate asset rebuild: %s\n", e.what());
+                StartShutdown();
+            }
+        }
     }
 
     if (gArgs.GetBoolArg("-stopafterblockimport", DEFAULT_STOPAFTERBLOCKIMPORT)) {
@@ -1526,8 +1545,10 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
     LogPrintf("* Using %.1fMiB for in-memory UTXO set (plus up to %.1fMiB of unused mempool space)\n", nCoinCacheUsage * (1.0 / 1024 / 1024), nMempoolSizeMax * (1.0 / 1024 / 1024));
 
     bool fLoaded = false;
+    bool fChainstateAssetRebuild = false;
     while (!fLoaded && !fRequestShutdown) {
         bool fReset = fReindex;
+        fChainstateAssetRebuild = false;
         std::string strLoadError;
 
         uiInterface.InitMessage(_("Loading block index..."));
@@ -1541,6 +1562,14 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
                 delete pcoinscatcher;
                 delete pblocktree;
                 pblocktree = new CBlockTreeDB(nBlockTreeDBCache, false, fReset, dbMaxFileSize);
+
+                // Do not start with a potentially mixed old coin/new asset state.
+                // A full reindex may still be explicitly requested.
+                bool interruptedAssetRebuild = false;
+                if (!fReset && pblocktree->ReadFlag("chainstate_asset_rebuild", interruptedAssetRebuild) &&
+                    interruptedAssetRebuild && !fReindexChainState) {
+                    return InitError(_("An interrupted chainstate asset rebuild was detected. Restart with -reindex-chainstate to recover."));
+                }
 
                 /** RVN START */
                 {
@@ -1601,15 +1630,18 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
 
                     // Read for fAssetIndex to make sure that we only load asset address balances if it if true
                     pblocktree->ReadFlag("assetindex", fAssetIndex);
-                    // Need to load assets before we verify the database
-                    if (!passetsdb->LoadAssets()) {
-                        strLoadError = _("Failed to load Assets Database");
-                        break;
-                    }
+                    // A chainstate-only rebuild will recreate the derived asset databases
+                    // after checking the block index, so do not load their stale state.
+                    if (fReset || !fReindexChainState) {
+                        if (!passetsdb->LoadAssets()) {
+                            strLoadError = _("Failed to load Assets Database");
+                            break;
+                        }
 
-                    if (!passetsdb->ReadReissuedMempoolState())
-                        LogPrintf(
-                                "Database failed to load last Reissued Mempool State. Will have to start from empty state");
+                        if (!passetsdb->ReadReissuedMempoolState())
+                            LogPrintf(
+                                    "Database failed to load last Reissued Mempool State. Will have to start from empty state");
+                    }
 
                     LogPrintf("Successfully loaded assets from database.\nCache of assets size: %d\n",
                               passetsCache->Size());
@@ -1690,6 +1722,37 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
 
                 // At this point we're either in reindex or we've loaded a useful
                 // block tree into mapBlockIndex!
+
+                // Replaying blocks from an empty UTXO database also requires empty
+                // chain-derived asset state. Keep the block index and block files,
+                // and perform this only after the block-index compatibility checks.
+                if (fReindexChainState && !fReset) {
+                    if (fHavePruned) {
+                        return InitError(_("Chainstate reindex requires all block data. Please use -reindex to redownload pruned blocks."));
+                    }
+                    if (fRequestShutdown) break;
+
+                    // Persist the intent before destroying any of the databases.
+                    // Retain it across both abrupt exits and incomplete clean shutdowns.
+                    if (!pblocktree->WriteFlag("chainstate_asset_rebuild", true) || !pblocktree->Sync()) {
+                        return InitError(_("Failed to persist chainstate asset rebuild marker."));
+                    }
+                    fChainstateAssetRebuild = true;
+
+                    delete prestricteddb;
+                    prestricteddb = nullptr;
+                    delete passetsdb;
+                    passetsdb = nullptr;
+                    passetsdb = new CAssetsDB(nBlockTreeDBCache, false, true);
+                    prestricteddb = new CRestrictedDB(nBlockTreeDBCache, false, true);
+                    // The asset caches above are new and were deliberately not loaded.
+                    if (!passetsdb->LoadAssets()) {
+                        strLoadError = _("Failed to load Assets Database");
+                        break;
+                    }
+                    // Clear the in-memory reissuance tracking from any previous attempt.
+                    passetsdb->ReadReissuedMempoolState();
+                }
 
                 pcoinsdbview = new CCoinsViewDB(nCoinDBCache, false, fReset || fReindexChainState);
                 pcoinscatcher = new CCoinsViewErrorCatcher(pcoinsdbview);
@@ -1849,7 +1912,7 @@ bool AppInitMain(boost::thread_group& threadGroup, CScheduler& scheduler)
         vImportFiles.push_back(strFile);
     }
 
-    threadGroup.create_thread(boost::bind(&ThreadImport, vImportFiles));
+    threadGroup.create_thread(boost::bind(&ThreadImport, vImportFiles, fChainstateAssetRebuild));
 
     // Wait for genesis block to be processed
     {

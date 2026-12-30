@@ -84,6 +84,8 @@ public:
 
     //! Attempt to update from an older database format. Returns whether an error occurred.
     bool Upgrade();
+    // Persist pending coin database writes before completing a chainstate rebuild.
+    bool Sync() { return db.Sync(); }
     size_t EstimateSize() const override;
 };
 
