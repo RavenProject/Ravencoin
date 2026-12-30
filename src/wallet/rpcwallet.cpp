@@ -2757,14 +2757,17 @@ UniValue settxfee(const JSONRPCRequest& request)
     if (request.fHelp || request.params.size() < 1 || request.params.size() > 1)
         throw std::runtime_error(
             "settxfee amount\n"
-            "\nSet the transaction fee per kB. Overwrites the paytxfee parameter.\n"
+            "\nSet the transaction fee rate per kB. Overwrites the paytxfee parameter.\n"
+            "The actual fee for wallet-created transactions remains subject to fee policy,\n"
+            "including the wallet minimum (-mintxfee) and relay minimum (-minrelaytxfee).\n"
+            "A rate of zero switches back to automatic fee selection.\n"
             "\nArguments:\n"
             "1. amount         (numeric or string, required) The transaction fee in " + CURRENCY_UNIT + "/kB\n"
             "\nResult\n"
             "true|false        (boolean) Returns true if successful\n"
             "\nExamples:\n"
-            + HelpExampleCli("settxfee", "0.00001")
-            + HelpExampleRpc("settxfee", "0.00001")
+            + HelpExampleCli("settxfee", "0.02")
+            + HelpExampleRpc("settxfee", "0.02")
         );
 
     LOCK2(cs_main, pwallet->cs_wallet);
