@@ -3039,10 +3039,13 @@ bool static FlushStateToDisk(const CChainParams& chainparams, CValidationState &
     return true;
 }
 
+bool FlushStateToDisk(CValidationState& state) {
+    return FlushStateToDisk(GetParams(), state, FLUSH_STATE_ALWAYS);
+}
+
 void FlushStateToDisk() {
     CValidationState state;
-    const CChainParams& chainparams = GetParams();
-    FlushStateToDisk(chainparams, state, FLUSH_STATE_ALWAYS);
+    FlushStateToDisk(state);
 }
 
 void PruneAndFlush() {
