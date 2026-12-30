@@ -23,6 +23,7 @@ import socket
 from contextlib import closing
 from . import coverage
 from .authproxy import AuthServiceProxy, JSONRPCException
+from .port_allocator import leased_port
 
 logger = logging.getLogger("TestFramework.utils")
 
@@ -318,10 +319,6 @@ MAX_NODES = 8
 PORT_MIN = 11000
 # The number of ports to "reserve" for p2p and rpc, each
 PORT_RANGE = 5000
-# List to store P2P ports
-p2p_ports = [-1, -1, -1, -1, -1, -1, -1, -1]
-# List to store RPC ports
-rpc_ports = [-1, -1, -1, -1, -1, -1, -1, -1]
 
 
 class PortSeed:
@@ -373,21 +370,13 @@ def get_rpc_proxy(url, node_number, timeout=None, coverage_dir=None):
 
 
 def p2p_port(n):
-    if p2p_ports[n] is -1:
-        # Port isn't in the list, find one that is available
-        p2p_ports[n] = find_free_port()[0]
-        return p2p_ports[n]
-    else:
-        return p2p_ports[n]
+    assert 0 <= n < MAX_NODES
+    return leased_port("p2p", n)
 
 
 def rpc_port(n):
-    if rpc_ports[n] is -1:
-        # Port isn't in the list, find one that is available
-        rpc_ports[n] = find_free_port()[0]
-        return rpc_ports[n]
-    else:
-        return rpc_ports[n]
+    assert 0 <= n < MAX_NODES
+    return leased_port("rpc", n)
 
 
 def rpc_url(data_dir, i, rpchost=None):
