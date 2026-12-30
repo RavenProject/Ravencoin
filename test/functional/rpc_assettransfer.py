@@ -134,6 +134,9 @@ class AssetTransferTest(RavenTestFramework):
         assert_equal(n1.listassetbalancesbyaddress(n0_asset_change)["TRANSFER_TEST"], 150)
 
         self.log.info("Checking settxfee against the wallet and relay fee floor...")
+        help_text = n0.help("settxfee")
+        assert "-mintxfee" in help_text and "-minrelaytxfee" in help_text, help_text
+        assert "automatic fee selection" in help_text, help_text
         # The reported rates are below the default 0.01 RVN/kB minimum.
         # Use confirmed, isolated transfers and inspect each transaction's actual fee.
         for requested, expected in (
