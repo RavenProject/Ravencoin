@@ -6,6 +6,8 @@
 
 """Test transferring assets rpc calls"""
 
+from decimal import Decimal
+
 from test_framework.test_framework import RavenTestFramework
 from test_framework.util import connect_all_nodes_bi, assert_equal, assert_raises_rpc_error
 
@@ -130,6 +132,38 @@ class AssetTransferTest(RavenTestFramework):
         assert_equal(n1.listassetbalancesbyaddress(n1_already_received_address_2)["TRANSFER_TEST"], 200)
         assert_equal(n1.listassetbalancesbyaddress(n1_address)["TRANSFER_TEST"], 450)
         assert_equal(n1.listassetbalancesbyaddress(n0_asset_change)["TRANSFER_TEST"], 150)
+
+        self.log.info("Checking settxfee against the wallet and relay fee floor...")
+        help_text = n0.help("settxfee")
+        assert "-mintxfee" in help_text and "-minrelaytxfee" in help_text, help_text
+        assert "automatic fee selection" in help_text, help_text
+        # The reported rates are below the default 0.01 RVN/kB minimum.
+        # Use confirmed, isolated transfers and inspect each transaction's actual fee.
+        for requested, expected in (
+            (Decimal("0.000005"), Decimal("0.01")),
+            (Decimal("0.0001"), Decimal("0.01")),
+            (Decimal("0.01"), Decimal("0.01")),
+            (Decimal("0.02"), Decimal("0.02")),
+        ):
+            assert_equal(n0.settxfee(requested), True)
+            assert_equal(n0.getwalletinfo()["paytxfee"], requested)
+            destination = n1.getnewaddress()
+            txid = n0.transfer("TRANSFER_TEST", 1, destination)[0]
+            n0.generate(1)
+            self.sync_all()
+            assert_equal(n0.listassetbalancesbyaddress(destination)["TRANSFER_TEST"], 1)
+            tx = n0.gettransaction(txid)
+            size = len(tx["hex"]) // 2
+            fee = -tx["fee"]
+            target = expected * size / 1000
+            # Signed input sizes vary; allow a small overestimate but not a
+            # fee below the expected rate or close to the wrong rate.
+            assert target <= fee <= target * Decimal("1.05"), (requested, size, fee, target)
+            self.log.info("requested=%s expected=%s bytes=%d actual_fee=%s",
+                          requested, expected, size, fee)
+
+        assert_equal(n0.settxfee(0), True)
+        assert_equal(n0.getwalletinfo()["paytxfee"], 0)
 
         self.log.info("All Tests Passed")
 
