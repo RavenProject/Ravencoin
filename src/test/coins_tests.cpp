@@ -1018,7 +1018,24 @@ BOOST_FIXTURE_TEST_SUITE(coins_tests, BasicTestingSetup)
         CCoinsViewCache setup(&db);
         setup.SetBestBlock(uint256S("13"));
         setup.AddCoin(COutPoint(txid, 9), coin(9), false);
+        const uint256 many = uint256S("14");
+        for (uint32_t n = 9; n < 9 + MAX_TXID_LOOKUP_HINTS + 1; ++n) {
+            setup.AddCoin(COutPoint(many, n), coin(n), false);
+        }
         BOOST_REQUIRE(setup.Flush());
+
+        // A generic backed view is not assumed to preserve all hints.
+        CCoinsViewBacked wrapper(&db);
+        CCoinsViewCache wrapped(&wrapper);
+        hints.clear();
+        BOOST_CHECK(!wrapped.GetTxidLookupHints(txid, hints));
+        BOOST_CHECK_EQUAL(AccessByTxidForLookup(wrapped, txid).out.nValue, 9);
+
+        // Actual oversized backing-view queries must fall back as well.
+        hints.clear();
+        BOOST_CHECK(!db.GetTxidLookupHints(many, hints));
+        CCoinsViewCache oversized(&db);
+        BOOST_CHECK_EQUAL(AccessByTxidForLookup(oversized, many).out.nValue, 9);
 
         // Incomplete output lists are not accepted.
         hints.assign(MAX_TXID_LOOKUP_HINTS, 0);

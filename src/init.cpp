@@ -150,6 +150,11 @@ class CCoinsViewErrorCatcher final : public CCoinsViewBacked
 {
 public:
     explicit CCoinsViewErrorCatcher(CCoinsView* view) : CCoinsViewBacked(view) {}
+    // This wrapper is transparent for read-only hints. Other backed views
+    // must explicitly opt in; e.g. a mempool overlay may have additional coins.
+    bool GetTxidLookupHints(const uint256& txid, std::vector<uint32_t>& hints) const override {
+        return base->GetTxidLookupHints(txid, hints);
+    }
     bool GetCoin(const COutPoint &outpoint, Coin &coin) const override {
         try {
             return CCoinsViewBacked::GetCoin(outpoint, coin);
