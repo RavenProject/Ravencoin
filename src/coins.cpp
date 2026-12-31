@@ -13,6 +13,7 @@
 #include "tinyformat.h"
 #include "base58.h"
 
+#include <algorithm>
 #include <assert.h>
 #include <assets/assets.h>
 #include <wallet/wallet.h>
@@ -31,6 +32,10 @@ bool CCoinsView::HaveCoin(const COutPoint &outpoint) const
 
 CCoinsViewBacked::CCoinsViewBacked(CCoinsView *viewIn) : base(viewIn) { }
 bool CCoinsViewBacked::GetCoin(const COutPoint &outpoint, Coin &coin) const { return base->GetCoin(outpoint, coin); }
+bool CCoinsViewBacked::GetTxidLookupHints(const uint256& txid, std::vector<uint32_t>& hints) const
+{
+    return base->GetTxidLookupHints(txid, hints);
+}
 bool CCoinsViewBacked::HaveCoin(const COutPoint &outpoint) const { return base->HaveCoin(outpoint); }
 uint256 CCoinsViewBacked::GetBestBlock() const { return base->GetBestBlock(); }
 std::vector<uint256> CCoinsViewBacked::GetHeadBlocks() const { return base->GetHeadBlocks(); }
@@ -71,6 +76,25 @@ bool CCoinsViewCache::GetCoin(const COutPoint &outpoint, Coin &coin) const {
         return !coin.IsSpent();
     }
     return false;
+}
+
+bool CCoinsViewCache::GetTxidLookupHints(const uint256& txid, std::vector<uint32_t>& hints) const
+{
+    // Do not replace a bounded point lookup with an unbounded cache walk.
+    static constexpr size_t MAX_TXID_HINT_CACHE_ENTRIES = 100000;
+    if (cacheCoins.size() > MAX_TXID_HINT_CACHE_ENTRIES ||
+        !base->GetTxidLookupHints(txid, hints)) {
+        return false;
+    }
+    for (const auto& entry : cacheCoins) {
+        if (entry.first.hash == txid && !entry.second.coin.IsSpent()) {
+            if (hints.size() >= MAX_TXID_LOOKUP_HINTS) return false;
+            hints.push_back(entry.first.n);
+        }
+    }
+    // Keep backing-view candidates even if shadowed by a spent cache entry.
+    // AccessCoin resolves the overlay before accepting any candidate.
+    return true;
 }
 
 void CCoinsViewCache::AddCoin(const COutPoint &outpoint, Coin&& coin, bool possible_overwrite) {
@@ -531,6 +555,39 @@ const Coin& AccessByTxid(const CCoinsViewCache& view, const uint256& txid)
         const Coin& alternate = view.AccessCoin(iter);
         if (!alternate.IsSpent()) return alternate;
         ++iter.n;
+    }
+    return coinEmpty;
+}
+
+const Coin& AccessByTxidForLookup(const CCoinsViewCache& view, const uint256& txid)
+{
+    // Preserve the common case without scanning the cache or database prefix.
+    const size_t limit = GetMaxBlockWeight() / MIN_TRANSACTION_OUTPUT_WEIGHT;
+    COutPoint iter(txid, 0);
+    for (; iter.n < limit && iter.n < 8; ++iter.n) {
+        const Coin& coin = view.AccessCoin(iter);
+        if (!coin.IsSpent()) return coin;
+    }
+    if (iter.n >= limit) return coinEmpty;
+
+    std::vector<uint32_t> hints;
+    if (!view.GetTxidLookupHints(txid, hints)) {
+        // Unsupported views, large caches or incomplete database iteration
+        // retain the original point-lookup behavior.
+        for (; iter.n < limit; ++iter.n) {
+            const Coin& coin = view.AccessCoin(iter);
+            if (!coin.IsSpent()) return coin;
+        }
+        return coinEmpty;
+    }
+
+    // Database serialized ordering is not assumed to be numeric ordering.
+    std::sort(hints.begin(), hints.end());
+    hints.erase(std::unique(hints.begin(), hints.end()), hints.end());
+    for (uint32_t n : hints) {
+        if (n < iter.n || n >= limit) continue;
+        const Coin& coin = view.AccessCoin(COutPoint(txid, n));
+        if (!coin.IsSpent()) return coin;
     }
     return coinEmpty;
 }

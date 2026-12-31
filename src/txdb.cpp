@@ -69,6 +69,29 @@ bool CCoinsViewDB::GetCoin(const COutPoint &outpoint, Coin &coin) const {
     return db.Read(CoinEntry(&outpoint), coin);
 }
 
+bool CCoinsViewDB::GetTxidLookupHints(const uint256& txid, std::vector<uint32_t>& hints) const
+{
+    // Read only the existing key prefix. No coin is accepted until AccessCoin
+    // checks the active cache overlay through the ordinary point-read path.
+    std::unique_ptr<CDBIterator> cursor(const_cast<CDBWrapper&>(db).NewIterator());
+    cursor->Seek(std::make_pair(DB_COIN, txid));
+    while (cursor->Valid()) {
+        char type;
+        if (!cursor->GetKey(type)) return false;
+        if (type != DB_COIN) break;
+
+        COutPoint outpoint;
+        CoinEntry entry(&outpoint);
+        if (!cursor->GetKey(entry)) return false;
+        if (outpoint.hash != txid) break;
+        if (hints.size() >= MAX_TXID_LOOKUP_HINTS) return false;
+        hints.push_back(outpoint.n);
+        cursor->Next();
+    }
+    // Do not interpret an iterator error as an absent transaction.
+    return cursor->StatusOk();
+}
+
 bool CCoinsViewDB::HaveCoin(const COutPoint &outpoint) const {
     return db.Exists(CoinEntry(&outpoint));
 }
