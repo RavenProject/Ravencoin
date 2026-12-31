@@ -12,6 +12,7 @@
 #include "validation.h"
 #include "consensus/validation.h"
 
+#include <algorithm>
 #include <vector>
 #include <map>
 
@@ -943,6 +944,96 @@ BOOST_FIXTURE_TEST_SUITE(coins_tests, BasicTestingSetup)
                 for (char parent_flags : parent_value == ABSENT ? ABSENT_FLAGS : FLAGS)
                     for (char child_flags : child_value == ABSENT ? ABSENT_FLAGS : CLEAN_FLAGS)
                         CheckWriteCoins(parent_value, child_value, parent_value, parent_flags, child_flags, parent_flags);
+    }
+
+    BOOST_AUTO_TEST_CASE(txid_lookup_hints_overlay)
+    {
+        const uint256 txid = uint256S("01");
+        const uint256 neighbor = uint256S("02");
+        auto coin = [](CAmount value) {
+            return Coin(CTxOut(value, CScript() << OP_TRUE), 1, false);
+        };
+        CCoinsViewDB db(1 << 20, true);
+        CCoinsViewCache setup(&db);
+        setup.SetBestBlock(uint256S("03"));
+        for (uint32_t n : {9U, 128U, 16511U, 16512U}) {
+            setup.AddCoin(COutPoint(txid, n), coin(n), false);
+        }
+        setup.AddCoin(COutPoint(neighbor, 9), coin(99), false);
+        BOOST_REQUIRE(setup.Flush());
+
+        std::vector<uint32_t> hints;
+        BOOST_REQUIRE(db.GetTxidLookupHints(txid, hints));
+        std::sort(hints.begin(), hints.end());
+        const std::vector<uint32_t> expected{9, 128, 16511, 16512};
+        BOOST_CHECK_EQUAL_COLLECTIONS(hints.begin(), hints.end(), expected.begin(), expected.end());
+        hints.clear();
+        BOOST_REQUIRE(db.GetTxidLookupHints(uint256S("04"), hints));
+        BOOST_CHECK(hints.empty());
+
+        // Compare the selected value with the legacy numeric-order lookup,
+        // including indices whose serialized varint order is different.
+        auto check = [&](const CCoinsViewCache& view, CAmount value) {
+            const Coin actual = AccessByTxidForLookup(view, txid);
+            BOOST_REQUIRE(!actual.IsSpent());
+            BOOST_CHECK_EQUAL(actual.out.nValue, value);
+            BOOST_CHECK(actual == AccessByTxid(view, txid));
+        };
+        CCoinsViewCache view(&db);
+        check(view, 9);
+        BOOST_REQUIRE(view.SpendCoin(COutPoint(txid, 9)));
+        check(view, 128);
+        view.AddCoin(COutPoint(txid, 14), coin(14), false);
+        check(view, 14);
+        CCoinsViewCache nested(&view);
+        BOOST_REQUIRE(nested.SpendCoin(COutPoint(txid, 14)));
+        BOOST_REQUIRE(nested.SpendCoin(COutPoint(txid, 128)));
+        check(nested, 16511);
+        BOOST_REQUIRE(nested.SpendCoin(COutPoint(txid, 16511)));
+        check(nested, 16512);
+        BOOST_REQUIRE(nested.SpendCoin(COutPoint(txid, 16512)));
+        BOOST_CHECK(AccessByTxidForLookup(nested, txid).IsSpent());
+        BOOST_CHECK(AccessByTxid(nested, txid).IsSpent());
+        // Child-only changes must not affect the parent.
+        check(view, 14);
+    }
+
+    BOOST_AUTO_TEST_CASE(txid_lookup_hints_fallback)
+    {
+        const uint256 txid = uint256S("11");
+        const uint256 filler = uint256S("12");
+        auto coin = [](CAmount value) {
+            return Coin(CTxOut(value, CScript() << OP_TRUE), 1, false);
+        };
+
+        // Generic views that do not support hints retain ordinary lookups.
+        CCoinsViewTest unsupported;
+        CCoinsViewCache plain(&unsupported);
+        plain.AddCoin(COutPoint(txid, 9), coin(9), false);
+        std::vector<uint32_t> hints;
+        BOOST_CHECK(!plain.GetTxidLookupHints(txid, hints));
+        BOOST_CHECK_EQUAL(AccessByTxidForLookup(plain, txid).out.nValue, 9);
+
+        CCoinsViewDB db(1 << 20, true);
+        CCoinsViewCache setup(&db);
+        setup.SetBestBlock(uint256S("13"));
+        setup.AddCoin(COutPoint(txid, 9), coin(9), false);
+        BOOST_REQUIRE(setup.Flush());
+
+        // Incomplete output lists are not accepted.
+        hints.assign(MAX_TXID_LOOKUP_HINTS, 0);
+        BOOST_CHECK(!db.GetTxidLookupHints(txid, hints));
+
+        // A large cache takes the unchanged point-lookup fallback.
+        CCoinsViewCache crowded(&db);
+        for (uint32_t n = 0; n < 100001; ++n) {
+            crowded.AddCoin(COutPoint(filler, n), coin(1), false);
+        }
+        hints.clear();
+        BOOST_CHECK(!crowded.GetTxidLookupHints(txid, hints));
+        const Coin actual = AccessByTxidForLookup(crowded, txid);
+        BOOST_CHECK_EQUAL(actual.out.nValue, 9);
+        BOOST_CHECK(actual == AccessByTxid(crowded, txid));
     }
 
 BOOST_AUTO_TEST_SUITE_END()
