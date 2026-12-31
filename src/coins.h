@@ -148,6 +148,9 @@ private:
     uint256 hashBlock;
 };
 
+// Bound optional lookup hints; exceeding the bound uses the legacy lookup.
+static constexpr size_t MAX_TXID_LOOKUP_HINTS = 4096;
+
 /** Abstract view on the open txout dataset. */
 class CCoinsView
 {
@@ -157,6 +160,11 @@ public:
      *  When false is returned, coin's value is unspecified.
      */
     virtual bool GetCoin(const COutPoint &outpoint, Coin &coin) const;
+
+    /** Append candidate output indexes for a txid, including any unspent
+     *  outputs. False means the list is incomplete or unsupported; callers
+     *  must fall back. Candidates may include spent outputs and duplicates. */
+    virtual bool GetTxidLookupHints(const uint256&, std::vector<uint32_t>&) const { return false; }
 
     //! Just check whether a given outpoint is unspent.
     virtual bool HaveCoin(const COutPoint &outpoint) const;
@@ -228,6 +236,7 @@ public:
 
     // Standard CCoinsView methods
     bool GetCoin(const COutPoint &outpoint, Coin &coin) const override;
+    bool GetTxidLookupHints(const uint256& txid, std::vector<uint32_t>& hints) const override;
     bool HaveCoin(const COutPoint &outpoint) const override;
     uint256 GetBestBlock() const override;
     void SetBestBlock(const uint256 &hashBlock);
@@ -317,5 +326,9 @@ void AddCoins(CCoinsViewCache& cache, const CTransaction& tx, int nHeight, uint2
 // which is not found in the cache, it can cause up to MAX_OUTPUTS_PER_BLOCK
 // lookups to database, so it should be used with care.
 const Coin& AccessByTxid(const CCoinsViewCache& cache, const uint256& txid);
+
+// Optional bounded hints for read-only transaction lookup. Consensus callers
+// continue to use AccessByTxid.
+const Coin& AccessByTxidForLookup(const CCoinsViewCache& cache, const uint256& txid);
 
 #endif // RAVEN_COINS_H

@@ -132,6 +132,7 @@ public:
     ~CDBIterator();
 
     bool Valid() const;
+    bool StatusOk() const { return piter->status().ok(); }
 
     void SeekToFirst();
 
