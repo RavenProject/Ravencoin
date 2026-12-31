@@ -375,6 +375,9 @@ class RavenTestFramework:
                 break
 
         if create_cache:
+            # Generating the cache uses temporary mock time. Preserve the
+            # time requested by the test so cold and warm cache runs agree.
+            test_mocktime = self.mocktime
             self.log.debug("Creating data directories from cached datadir")
 
             # find and delete old cache directories if any exist
@@ -419,7 +422,7 @@ class RavenTestFramework:
             # Shut them down, and clean up cache directories:
             self.stop_nodes()
             self.nodes = []
-            self.disable_mocktime()
+            self.mocktime = test_mocktime
             for i in range(MAX_NODES):
                 os.remove(log_filename(self.options.cachedir, i, "debug.log"))
                 os.remove(log_filename(self.options.cachedir, i, "db.log"))
