@@ -82,6 +82,7 @@ BASE_SCRIPTS= [
     'wallet_create_tx.py',
     # vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv Tests less than 30s vvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvvv
     'feature_rewards.py',
+    'rpc_snapshot_purge.py',
     'wallet_basic.py',
     'mempool_limit.py',
     'feature_assets.py',
