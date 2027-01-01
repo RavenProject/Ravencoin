@@ -530,15 +530,10 @@ if TARGET_WINDOWS
 raven_tx_SOURCES += raven-tx-res.rc
 endif
 
-raven_tx_LDADD = \
-  $(LIBUNIVALUE) \
-  $(LIBRAVEN_COMMON) \
-  $(LIBRAVEN_UTIL) \
-  $(LIBRAVEN_CONSENSUS) \
-  $(LIBRAVEN_CRYPTO) \
-  $(LIBSECP256K1)
-
-raven_tx_LDADD += $(BOOST_LIBS) $(CRYPTO_LIBS)
+# The standalone asset decoder and prevout cache depend on server
+# implementations. Preserve repeated archives for cyclic references.
+raven_tx_LIBTOOLFLAGS = --preserve-dup-deps
+raven_tx_LDADD = $(LIBRAVEN_COMMON) $(LIBRAVEN_SERVER) $(LIBRAVEN_WALLET) $(ravend_LDADD) $(LIBRAVEN_SERVER) $(LIBRAVEN_WALLET) $(ravend_LDADD)
 #
 
 # ravenconsensus library #
