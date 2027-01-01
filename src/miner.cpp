@@ -4,6 +4,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include "miner.h"
 
 #include "amount.h"
@@ -28,7 +32,9 @@
 #include "utilmoneystr.h"
 #include "validationinterface.h"
 
+#ifdef ENABLE_WALLET
 #include "wallet/wallet.h"
+#endif
 //#include "wallet/rpcwallet.h"
 
 
@@ -38,7 +44,9 @@
 #include <utility>
 
 
+#ifdef ENABLE_WALLET
 extern std::vector<CWalletRef> vpwallets;
+#endif
 //////////////////////////////////////////////////////////////////////////////
 //
 // RavenMiner
@@ -497,6 +505,7 @@ void IncrementExtraNonce(CBlock* pblock, const CBlockIndex* pindexPrev, unsigned
 }
 
 
+#ifdef ENABLE_WALLET
 static bool ProcessBlockFound(const CBlock* pblock, const CChainParams& chainparams)
 {
     LogPrintf("%s\n", pblock->ToString());
@@ -697,8 +706,11 @@ void static RavenMiner(const CChainParams& chainparams)
     }
 }
 
+#endif // ENABLE_WALLET
+
 int GenerateRavens(bool fGenerate, int nThreads, const CChainParams& chainparams)
 {
+#ifdef ENABLE_WALLET
 
     static boost::thread_group* minerThreads = NULL;
 
@@ -728,4 +740,7 @@ int GenerateRavens(bool fGenerate, int nThreads, const CChainParams& chainparams
     }
 
     return(numCores);
+#else
+    return GetNumCores();
+#endif
 }

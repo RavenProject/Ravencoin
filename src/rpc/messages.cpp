@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include "assets/assets.h"
 #include "assets/assetdb.h"
 #include "assets/messages.h"
@@ -28,10 +32,12 @@
 #include "timedata.h"
 #include "util.h"
 #include "utilmoneystr.h"
+#ifdef ENABLE_WALLET
 #include "wallet/coincontrol.h"
 #include "wallet/feebumper.h"
 #include "wallet/wallet.h"
 #include "wallet/walletdb.h"
+#endif
 
 std::string MessageActivationWarning()
 {

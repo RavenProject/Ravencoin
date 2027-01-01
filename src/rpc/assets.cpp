@@ -4,6 +4,10 @@
 
 //#include <amount.h>
 //#include <base58.h>
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include "assets/assets.h"
 #include "assets/assetdb.h"
 #include <map>
@@ -31,11 +35,14 @@
 #include "timedata.h"
 #include "util.h"
 #include "utilmoneystr.h"
+#ifdef ENABLE_WALLET
 #include "wallet/coincontrol.h"
 #include "wallet/feebumper.h"
 #include "wallet/wallet.h"
 #include "wallet/walletdb.h"
+#endif
 
+#ifdef ENABLE_WALLET
 void CheckRestrictedAssetTransferInputs(const CWalletTx& transaction, const std::string& asset_name) {
     // Do a validity check before commiting the transaction
     if (IsAssetNameAnRestricted(asset_name)) {
@@ -63,6 +70,8 @@ void CheckRestrictedAssetTransferInputs(const CWalletTx& transaction, const std:
         }
     }
 }
+
+#endif // ENABLE_WALLET
 
 std::string AssetActivationWarning()
 {

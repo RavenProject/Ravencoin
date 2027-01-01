@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include <utilstrencodings.h>
 #include <hash.h>
 #include <validation.h>
@@ -13,11 +17,15 @@
 #include <net.h>
 #include <base58.h>
 #include <consensus/validation.h>
+#ifdef ENABLE_WALLET
 #include <wallet/coincontrol.h>
+#endif
 #include <utilmoneystr.h>
 #include "assets/rewards.h"
 #include "assetsnapshotdb.h"
+#ifdef ENABLE_WALLET
 #include "wallet/wallet.h"
+#endif
 
 std::map<uint256, CRewardSnapshot> mapRewardSnapshots;
 

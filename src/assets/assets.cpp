@@ -2,6 +2,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include <regex>
 #include <script/script.h>
 #include <version.h>
@@ -15,7 +19,9 @@
 #include <validation.h>
 #include <txmempool.h>
 #include <tinyformat.h>
+#ifdef ENABLE_WALLET
 #include <wallet/wallet.h>
+#endif
 #include <boost/algorithm/string.hpp>
 #include <consensus/validation.h>
 #include <rpc/protocol.h>
@@ -24,10 +30,14 @@
 #include "assetdb.h"
 #include "assettypes.h"
 #include "protocol.h"
+#ifdef ENABLE_WALLET
 #include "wallet/coincontrol.h"
+#endif
 #include "utilmoneystr.h"
 #include "coins.h"
+#ifdef ENABLE_WALLET
 #include "wallet/wallet.h"
+#endif
 #include "LibBoolEE.h"
 
 #define SIX_MONTHS 15780000 // Six months worth of seconds

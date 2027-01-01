@@ -3,6 +3,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include <assets/assets.h>
 #include <script/standard.h>
 #include <util.h>
@@ -15,7 +19,9 @@
 #include "script/interpreter.h"
 #include "validation.h"
 #include <cmath>
+#ifdef ENABLE_WALLET
 #include <wallet/wallet.h>
+#endif
 #include <base58.h>
 #include <tinyformat.h>
 
@@ -631,10 +637,10 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (totalInputs.count(data.assetName))
                 totalInputs.at(data.assetName) += data.nAmount;
             else
-                totalInputs.insert(make_pair(data.assetName, data.nAmount));
+                totalInputs.insert(std::make_pair(data.assetName, data.nAmount));
 
             if (AreMessagesDeployed()) {
-                mapAddresses.insert(make_pair(data.assetName,EncodeDestination(data.destination)));
+                mapAddresses.insert(std::make_pair(data.assetName,EncodeDestination(data.destination)));
             }
 
             if (IsAssetNameAnRestricted(data.assetName)) {
@@ -696,7 +702,7 @@ bool Consensus::CheckTxAssets(const CTransaction& tx, CValidationState& state, c
             if (totalOutputs.count(transfer.strName))
                 totalOutputs.at(transfer.strName) += transfer.nAmount;
             else
-                totalOutputs.insert(make_pair(transfer.strName, transfer.nAmount));
+                totalOutputs.insert(std::make_pair(transfer.strName, transfer.nAmount));
 
             if (!fRunningUnitTests) {
                 if (IsAssetNameAnOwner(transfer.strName)) {

@@ -3,6 +3,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include "core_io.h"
 
 #include "base58.h"
@@ -14,7 +18,10 @@
 #include "streams.h"
 #include <univalue.h>
 #include <iomanip>
+#include <cmath>
+#ifdef ENABLE_WALLET
 #include <wallet/wallet.h>
+#endif
 #include "util.h"
 #include "utilmoneystr.h"
 #include "utilstrencodings.h"
