@@ -10,6 +10,7 @@
 #include <list>
 #include <unordered_map>
 #include "amount.h"
+#include "pubkey.h"
 #include "script/standard.h"
 #include "primitives/transaction.h"
 
@@ -17,6 +18,17 @@
 #define MIN_UNIT 0
 
 class CAssetsCache;
+
+struct CAssetOutputEntry
+{
+    txnouttype type;
+    std::string assetName;
+    CTxDestination destination;
+    CAmount nAmount = 0;
+    std::string message;
+    int64_t expireTime;
+    int vout;
+};
 
 enum class AssetType
 {

@@ -4,6 +4,10 @@
 // Distributed under the MIT software license, see the accompanying
 // file COPYING or http://www.opensource.org/licenses/mit-license.php.
 
+#if defined(HAVE_CONFIG_H)
+#include "config/raven-config.h"
+#endif
+
 #include "validation.h"
 
 #include "arith_uint256.h"
@@ -51,7 +55,9 @@
 #include <boost/algorithm/string/join.hpp>
 #include <boost/thread.hpp>
 #include <script/ismine.h>
+#ifdef ENABLE_WALLET
 #include <wallet/wallet.h>
+#endif
 
 #include "assets/assets.h"
 #include "assets/assetdb.h"
