@@ -74,6 +74,15 @@ std::string RestrictedActivationWarning()
     return AreRestrictedAssetsDeployed() ? "" : "\nTHIS COMMAND IS NOT YET ACTIVE! Restricted assets must be active\n\n";
 }
 
+// RPC preflight only: the existing verifier reader expects a one-byte push
+// length, which can encode at most 75 bytes including the CompactSize prefix.
+// Do not change the shared verifier parser or consensus validation rules.
+static void CheckRPCVerifierSerializationLength(const std::string& strippedVerifier)
+{
+    if (strippedVerifier.size() > 74)
+        throw JSONRPCError(RPC_INVALID_PARAMETER, "Verifier string exceeds the currently serializable limit of 74 bytes after whitespace and '#' are removed");
+}
+
 std::string AssetTypeToString(AssetType& assetType)
 {
     switch (assetType)
@@ -2496,7 +2505,7 @@ UniValue issuerestrictedasset(const JSONRPCRequest& request)
                 "\nArguments:\n"
                 "1. \"asset_name\"            (string, required) a unique name, starts with '$', if '$' is not there it will be added automatically\n"
                 "2. \"qty\"                   (numeric, required) the quantity of the asset to be issued\n"
-                "3. \"verifier\"              (string, required) the verifier string that will be evaluated when restricted asset transfers are made\n"
+                "3. \"verifier\"              (string, required) the verifier string that will be evaluated when restricted asset transfers are made (max 74 bytes after whitespace and '#' are removed)\n"
                 "4. \"to_address\"            (string, required) address asset will be sent to, this address must meet the verifier string requirements\n"
                 "5. \"change_address\"        (string, optional, default=\"\") address that the rvn change will be sent to, if it is empty, change address will be generated for you\n"
                 "6. \"units\"                 (integer, optional, default=0, min=0, max=8) the number of decimals precision for the asset (0 for whole units (\"1\"), 8 for max precision (\"1.00000000\")\n"
@@ -2558,6 +2567,7 @@ UniValue issuerestrictedasset(const JSONRPCRequest& request)
 
 
     std::string verifierStripped = GetStrippedVerifierString(verifier_string);
+    CheckRPCVerifierSerializationLength(verifierStripped);
 
     // Validate the verifier string with the given to_address
     std::string strError = "";
@@ -2645,7 +2655,7 @@ UniValue reissuerestrictedasset(const JSONRPCRequest& request)
                 "2. \"qty\"                   (numeric, required) the additional quantity of the asset to be issued\n"
                 "3. \"to_address\"            (string, required) address asset will be sent to, this address must meet the verifier string requirements\n"
                 "4. \"change_verifier\"       (boolean, optional, default=false) if the verifier string will get changed\n"
-                "5. \"new_verifier\"          (string, optional, default=\"\") the new verifier string that will be evaluated when restricted asset transfers are made\n"
+                "5. \"new_verifier\"          (string, optional, default=\"\") the new verifier string that will be evaluated when restricted asset transfers are made (max 74 bytes after whitespace and '#' are removed)\n"
                 "6. \"change_address\"        (string, optional, default=\"\") address that the rvn change will be sent to, if it is empty, change address will be generated for you\n"
                 "7. \"new_units\"             (numeric, optional, default=-1) the new units that will be associated with the asset\n"
                 "8. \"reissuable\"            (boolean, optional, default=true (false for unique assets)) whether future reissuance is allowed\n"
@@ -2755,6 +2765,8 @@ UniValue reissuerestrictedasset(const JSONRPCRequest& request)
     crtl.destChange = DecodeDestination(change_address);
 
     std::string verifierStripped = GetStrippedVerifierString(verifier_string);
+    if (fChangeVerifier)
+        CheckRPCVerifierSerializationLength(verifierStripped);
 
     // Create the Transaction
     if (!CreateReissueAssetTransaction(pwallet, crtl, reissueAsset, to_address, error, transaction, reservekey, nRequiredFee, fChangeVerifier ? &verifierStripped : nullptr))
@@ -2895,7 +2907,7 @@ UniValue isvalidverifierstring(const JSONRPCRequest& request)
                 "\nChecks to see if the given verifier string is valid\n"
 
                 "\nArguments:\n"
-                "1. \"verifier_string\"   (string, required) the verifier string to check\n"
+                "1. \"verifier_string\"   (string, required) the verifier string to check (max 74 bytes after whitespace and '#' are removed)\n"
 
                 "\nResult:\n"
                 "\"xxxxxxx\", (string) If the verifier string is valid, and the reason\n"
@@ -2914,6 +2926,7 @@ UniValue isvalidverifierstring(const JSONRPCRequest& request)
     std::string verifier_string = request.params[0].get_str();
 
     std::string stripped_verifier_string = GetStrippedVerifierString(verifier_string);
+    CheckRPCVerifierSerializationLength(stripped_verifier_string);
 
     std::string strError;
     if (!ContextualCheckVerifierString(passets, stripped_verifier_string, "", strError)) {

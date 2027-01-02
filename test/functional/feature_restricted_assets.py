@@ -572,6 +572,81 @@ class RestrictedAssetsTest(RavenTestFramework):
         for s in invalid_non_issued:
             assert_raises_rpc_error(-8, "contains-non-issued-qualifier", n0.isvalidverifierstring, s)
 
+    def verifier_serialization_boundary(self):
+        self.log.info("Testing verifier serialization boundary and wallet preflight...")
+        n0, n1 = self.nodes
+        address = n0.getnewaddress()
+
+        def confirm():
+            n0.generate(1)
+            self.sync_all()
+
+        def check_asset(asset, amount, verifier):
+            for node in (n0, n1):
+                data = node.getassetdata(asset)
+                assert_equal(amount, data['amount'])
+                assert_equal(verifier, data['verifier_string'])
+                assert_equal(verifier, node.getverifierstring(asset))
+
+        def wallet_state():
+            info = n0.getwalletinfo()
+            keys = ('txcount', 'balance', 'unconfirmed_balance', 'immature_balance', 'keypoolsize')
+            return ({key: info[key] for key in keys}, sorted(n0.getrawmempool()))
+
+        def reject_without_wallet_change(rpc, *args):
+            before = wallet_state()
+            assert_raises_rpc_error(-8, "currently serializable limit of 74 bytes", rpc, *args)
+            assert_equal(before, wallet_state())
+
+        for qualifier in ("#VQA", "#VQAB"):
+            n0.issuequalifierasset(qualifier)
+            confirm()
+            n0.addtagtoaddress(qualifier, address)
+            confirm()
+
+        for length in (4, 72, 73, 74, 75, 76, 77, 78, 79, 80, 81):
+            count, longer = divmod(length + 1, 4)
+            expression = " & ".join(["#VQAB"] * longer + ["#VQA"] * (count - longer))
+            stripped = expression.replace("#", "").replace(" ", "")
+            assert_equal(length, len(stripped))
+            issue_root = "VRPCISS%03d" % length
+            reissue_root = "VRPCREISS%03d" % length
+            issue_asset = "$" + issue_root
+            reissue_asset = "$" + reissue_root
+            n0.issue(issue_root)
+            confirm()
+            n0.issue(reissue_root)
+            confirm()
+            n0.issuerestrictedasset(reissue_asset, 1, "#VQA", address)
+            confirm()
+            check_asset(reissue_asset, 1, "VQA")
+
+            if length <= 74:
+                assert_equal("Valid Verifier", n0.isvalidverifierstring(expression))
+                n0.issuerestrictedasset(issue_asset, 1, expression, address)
+                confirm()
+                check_asset(issue_asset, 1, stripped)
+                n0.reissuerestrictedasset(reissue_asset, 1, address, True, expression)
+                confirm()
+                check_asset(reissue_asset, 2, stripped)
+            else:
+                assert_raises_rpc_error(-8, "currently serializable limit of 74 bytes",
+                                        n0.isvalidverifierstring, expression)
+                reject_without_wallet_change(n0.issuerestrictedasset, issue_asset, 1, expression, address)
+                reject_without_wallet_change(n0.reissuerestrictedasset, reissue_asset, 1, address, True, expression)
+                confirm()
+                check_asset(reissue_asset, 1, "VQA")
+            self.log.info("VERIFIER_PREFLIGHT length=%d PASS", length)
+
+        # The new verifier argument remains ignored when change_verifier is false.
+        n0.reissuerestrictedasset(reissue_asset, 1, address)
+        confirm()
+        check_asset(reissue_asset, 2, "VQA")
+        n0.reissuerestrictedasset(reissue_asset, 1, address, False, expression)
+        confirm()
+        check_asset(reissue_asset, 3, "VQA")
+        self.log.info("VERIFIER_PREFLIGHT omitted and disabled verifier-change controls PASS")
+
     def run_test(self):
         self.activate_restricted_assets()
 
@@ -585,6 +660,7 @@ class RestrictedAssetsTest(RavenTestFramework):
         self.freezing()
         self.global_freezing()
         self.isvalidverifierstring()
+        self.verifier_serialization_boundary()
 
 
 if __name__ == '__main__':
